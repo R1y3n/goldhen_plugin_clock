@@ -469,7 +469,8 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
 
     /* Notification includes version so user can tell it's the updated build */
     char msg[128];
-    snprintf(msg, sizeof(msg), "Clock v%u loaded", g_pluginVersion);
+    snprintf(msg, sizeof(msg), "Clock v%d.%02d loaded",
+             (g_pluginVersion >> 8) & 0xFF, g_pluginVersion & 0xFF);
     NotifyStatic(TEX_ICON_SYSTEM, msg);
 
     final_printf("[clock] plugin_load complete\n");
