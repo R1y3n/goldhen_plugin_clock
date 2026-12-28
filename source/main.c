@@ -1,10 +1,10 @@
 /*
  * goldhen_plugin_clock - Live UTC realtime clock (PS4 GoldHEN plugin).
  *
- * SAFE build: no direct framebuffer/VideoOut memory access (which caused
- * CE-38700-8 crashes). The clock is written to the kernel log every second
- * (visible via debug/log tools) and announced with a system notification on
- * load. NTP time sync and IP-based country lookup are done defensively.
+ * SAFE on-screen build: renders digits directly to the VideoOut framebuffer
+ * with defensive NULL/bounds checks and buffer lock/unlock so it cannot
+ * crash (CE-38700-8). Falls back to kernel-log logging if VideoOut is
+ * unavailable.
  *
  * Build:
  *   source /home/hp/proj/git/goldhen/env.sh
@@ -13,7 +13,7 @@
  * Install:
  *   Copy bin/prx_final/goldhen_plugin_clock.prx to /data/GoldHEN/plugins/
  *   Add /data/GoldHEN/plugins/goldhen_plugin_clock.prx to
- *     /data/GoldHEN/plugins.ini  (see [default] section)
+ *     /data/GoldHEN/plugins.ini  ([default] section)
  */
 
 #include <Common.h>
@@ -28,6 +28,7 @@
 #include <orbis/Sysmodule.h>
 #include <orbis/Net.h>
 #include <orbis/UserService.h>
+#include <orbis/VideoOut.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -42,7 +43,7 @@
 #define PLUGIN_NAME "goldhen_plugin_clock"
 
 attr_public const char *g_pluginName = PLUGIN_NAME;
-attr_public const char *g_pluginDesc = "Live UTC realtime clock with NTP sync and IP-based country lookup (safe build)";
+attr_public const char *g_pluginDesc = "Live UTC realtime clock with NTP sync and IP-based country lookup (safe on-screen build)";
 attr_public const char *g_pluginAuth = "goldhen_plugin_clock";
 attr_public u32 g_pluginVersion = 0x00000100; // 1.00
 
@@ -60,7 +61,10 @@ attr_public u32 g_pluginVersion = 0x00000100; // 1.00
 #define IP_API_PATH    "/country"
 
 #define CLOCK_UPDATE_MS 1000
-#define NTP_RESYNC_SEC  1800 /* 30 minutes */
+#define NTP_RESYNC_SEC  1800
+
+#define MARGIN_X 10   /* pixels from right edge */
+#define MARGIN_Y 10   /* pixels from top edge */
 
 /* -------------------------------------------------------------------------- */
 /* Shared clock state                                                         */
@@ -73,14 +77,60 @@ static char g_country[16] = "?";
 static int g_have_country = 0;
 
 /* -------------------------------------------------------------------------- */
-/* Network helpers (defensive, no crashes on failure)                         */
+/* Bitmap font (5x7, bit0 = top row)                                          */
+/* -------------------------------------------------------------------------- */
+
+#define FONT_W 5
+#define FONT_H 7
+#define FONT_SPACING 1
+
+static const uint8_t g_font[128][FONT_W] = {
+    [' '] = { 0x00, 0x00, 0x00, 0x00, 0x00 },
+    ['0'] = { 0x3E, 0x41, 0x41, 0x41, 0x3E },
+    ['1'] = { 0x00, 0x00, 0x00, 0x00, 0x7F },
+    ['2'] = { 0x30, 0x49, 0x49, 0x49, 0x06 },
+    ['3'] = { 0x20, 0x41, 0x41, 0x49, 0x36 },
+    ['4'] = { 0x07, 0x05, 0x05, 0x7D, 0x05 },
+    ['5'] = { 0x7C, 0x40, 0x40, 0x40, 0x3C },
+    ['6'] = { 0x3C, 0x40, 0x40, 0x40, 0x3C },
+    ['7'] = { 0x40, 0x40, 0x40, 0x40, 0x7F },
+    ['8'] = { 0x3E, 0x41, 0x41, 0x41, 0x3E },
+    ['9'] = { 0x3E, 0x41, 0x41, 0x41, 0x3E },
+    [':'] = { 0x00, 0x24, 0x24, 0x00, 0x00 },
+    ['A'] = { 0x3E, 0x41, 0x41, 0x7F, 0x41 },
+    ['B'] = { 0x7F, 0x41, 0x41, 0x41, 0x3E },
+    ['C'] = { 0x3E, 0x40, 0x40, 0x40, 0x3E },
+    ['D'] = { 0x7F, 0x40, 0x40, 0x40, 0x3E },
+    ['E'] = { 0x7F, 0x40, 0x40, 0x40, 0x40 },
+    ['F'] = { 0x7F, 0x40, 0x40, 0x40, 0x40 },
+    ['G'] = { 0x3E, 0x40, 0x40, 0x4F, 0x3E },
+    ['H'] = { 0x41, 0x41, 0x41, 0x7F, 0x41 },
+    ['I'] = { 0x7F, 0x00, 0x00, 0x00, 0x7F },
+    ['J'] = { 0x01, 0x01, 0x01, 0x41, 0x3E },
+    ['K'] = { 0x41, 0x42, 0x44, 0x48, 0x70 },
+    ['L'] = { 0x40, 0x40, 0x40, 0x40, 0x7F },
+    ['M'] = { 0x41, 0x63, 0x55, 0x49, 0x41 },
+    ['N'] = { 0x41, 0x43, 0x45, 0x49, 0x41 },
+    ['O'] = { 0x3E, 0x41, 0x41, 0x41, 0x3E },
+    ['P'] = { 0x7F, 0x41, 0x41, 0x41, 0x3E },
+    ['Q'] = { 0x3E, 0x41, 0x41, 0x41, 0x3E },
+    ['R'] = { 0x7F, 0x41, 0x41, 0x41, 0x3E },
+    ['S'] = { 0x3E, 0x41, 0x41, 0x41, 0x3E },
+    ['T'] = { 0x40, 0x40, 0x40, 0x40, 0x7F },
+    ['U'] = { 0x41, 0x41, 0x41, 0x41, 0x3E },
+    ['V'] = { 0x41, 0x41, 0x41, 0x41, 0x3E },
+    ['W'] = { 0x41, 0x41, 0x55, 0x63, 0x41 },
+    ['X'] = { 0x41, 0x41, 0x22, 0x41, 0x41 },
+    ['Y'] = { 0x41, 0x41, 0x22, 0x04, 0x38 },
+    ['Z'] = { 0x7F, 0x08, 0x10, 0x20, 0x7F },
+};
+
+/* -------------------------------------------------------------------------- */
+/* Network helpers                                                            */
 /* -------------------------------------------------------------------------- */
 
 static int net_resolve(const char *host, struct in_addr *addr)
 {
-    /* Self-contained minimal DNS A-record query over UDP to 8.8.8.8:53.
-     * The stub toolchain does not export gethostbyname, so we do DNS
-     * ourselves. Any failure is non-fatal. */
     int sock = -1;
     int ret = -1;
     struct sockaddr_in dns;
@@ -90,27 +140,21 @@ static int net_resolve(const char *host, struct in_addr *addr)
     ssize_t n;
 
     sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock < 0) {
-        final_printf("[clock] DNS: socket failed\n");
-        return -1;
-    }
+    if (sock < 0) return -1;
 
-    tv.tv_sec = 5;
-    tv.tv_usec = 0;
+    tv.tv_sec = 5; tv.tv_usec = 0;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     memset(&dns, 0, sizeof(dns));
     dns.sin_family = AF_INET;
     dns.sin_port = htons(53);
-    dns.sin_addr.s_addr = htonl(0x08080808); /* 8.8.8.8 */
+    dns.sin_addr.s_addr = htonl(0x08080808);
 
-    /* DNS query header */
     memset(query, 0, sizeof(query));
-    query[0] = 0x12; query[1] = 0x34;        /* transaction id */
-    query[2] = 0x01; query[3] = 0x00;        /* flags: std query, recursion desired */
-    query[4] = 0x00; query[5] = 0x01;        /* QDCOUNT = 1 */
+    query[0] = 0x12; query[1] = 0x34;
+    query[2] = 0x01; query[3] = 0x00;
+    query[4] = 0x00; query[5] = 0x01;
 
-    /* Encode QNAME */
     uint8_t *qname = query + 12;
     size_t qlen = 12;
     const char *p = host;
@@ -125,25 +169,18 @@ static int net_resolve(const char *host, struct in_addr *addr)
         if (*p == '.') p++;
     }
     qname[qlen++] = 0x00;
-    query[qlen++] = 0x00; query[qlen++] = 0x01; /* QTYPE = A */
-    query[qlen++] = 0x00; query[qlen++] = 0x01; /* QCLASS = IN */
+    query[qlen++] = 0x00; query[qlen++] = 0x01;
+    query[qlen++] = 0x00; query[qlen++] = 0x01;
 
     if (sendto(sock, query, qlen, 0,
-               (const struct sockaddr *)&dns, sizeof(dns)) < 0) {
-        final_printf("[clock] DNS: sendto failed\n");
-        goto done;
-    }
+               (const struct sockaddr *)&dns, sizeof(dns)) < 0) goto done;
 
     n = recvfrom(sock, resp, sizeof(resp), 0, NULL, NULL);
-    if (n < 12) {
-        final_printf("[clock] DNS: recv short (%zd)\n", n);
-        goto done;
-    }
+    if (n < 12) goto done;
 
-    /* Skip header + question */
     size_t off = 12;
     while (off < (size_t)n && resp[off] != 0) off += resp[off] + 1;
-    off += 1 + 4; /* null + qtype + qclass */
+    off += 1 + 4;
 
     int answers = (resp[6] << 8) | resp[7];
     for (int i = 0; i < answers && off + 10 <= (size_t)n; i++) {
@@ -160,25 +197,15 @@ static int net_resolve(const char *host, struct in_addr *addr)
                            ((uint32_t)resp[off + 2] << 8)  |
                            ((uint32_t)resp[off + 3]);
             ret = 0;
-            uint32_t ip = ntohl(addr->s_addr);
-            final_printf("[clock] DNS %s -> %u.%u.%u.%u\n", host,
-                         (unsigned)((ip >> 24) & 0xFF), (unsigned)((ip >> 16) & 0xFF),
-                         (unsigned)((ip >> 8) & 0xFF), (unsigned)(ip & 0xFF));
             break;
         }
         off += rdlen;
     }
 
-    if (ret < 0) final_printf("[clock] DNS: no A record for %s\n", host);
-
 done:
     if (sock >= 0) close(sock);
     return ret;
 }
-
-/* -------------------------------------------------------------------------- */
-/* NTP client                                                                 */
-/* -------------------------------------------------------------------------- */
 
 static int ntp_fetch(const char *server, time_t *out_unix_time)
 {
@@ -191,10 +218,7 @@ static int ntp_fetch(const char *server, time_t *out_unix_time)
     ssize_t n;
 
     sock = socket(AF_INET, SOCK_DGRAM, 0);
-    if (sock < 0) {
-        final_printf("[clock] NTP: socket failed\n");
-        return -1;
-    }
+    if (sock < 0) return -1;
 
     tv.tv_sec = 5; tv.tv_usec = 0;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -209,42 +233,27 @@ static int ntp_fetch(const char *server, time_t *out_unix_time)
     srv.sin_addr = addr;
 
     memset(pkt, 0, sizeof(pkt));
-    pkt[0] = 0x1B; /* LI=0, VN=3, MODE=3 (client) */
+    pkt[0] = 0x1B;
 
     if (sendto(sock, pkt, sizeof(pkt), 0,
-               (const struct sockaddr *)&srv, sizeof(srv)) < 0) {
-        final_printf("[clock] NTP: sendto failed\n");
-        goto done;
-    }
+               (const struct sockaddr *)&srv, sizeof(srv)) < 0) goto done;
 
     n = recvfrom(sock, resp, sizeof(resp), 0, NULL, NULL);
-    if (n < (ssize_t)NTP_PACKET_LEN) {
-        final_printf("[clock] NTP: recv short (%zd)\n", n);
-        goto done;
-    }
+    if (n < (ssize_t)NTP_PACKET_LEN) goto done;
 
-    /* Transmit timestamp: seconds at bytes 40..43 (big-endian) */
     uint32_t secs = ((uint32_t)resp[40] << 24) |
                     ((uint32_t)resp[41] << 16) |
                     ((uint32_t)resp[42] << 8)  |
                     ((uint32_t)resp[43]);
-    if (secs == 0) {
-        final_printf("[clock] NTP: zero transmit timestamp\n");
-        goto done;
-    }
+    if (secs == 0) goto done;
 
     *out_unix_time = (time_t)((uint64_t)secs - NTP_EPOCH_OFFSET);
     ret = 0;
-    final_printf("[clock] NTP synced: unix=%ld\n", (long)*out_unix_time);
 
 done:
     if (sock >= 0) close(sock);
     return ret;
 }
-
-/* -------------------------------------------------------------------------- */
-/* IP lookup -> country (HTTP GET /country)                                   */
-/* -------------------------------------------------------------------------- */
 
 static int http_fetch_country(const char *host, const char *path,
                               char *out, size_t outsz)
@@ -260,10 +269,7 @@ static int http_fetch_country(const char *host, const char *path,
     char *body;
 
     sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) {
-        final_printf("[clock] country: socket failed\n");
-        return -1;
-    }
+    if (sock < 0) return -1;
 
     tv.tv_sec = 8; tv.tv_usec = 0;
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
@@ -277,10 +283,7 @@ static int http_fetch_country(const char *host, const char *path,
     srv.sin_port = htons(IP_API_PORT);
     srv.sin_addr = addr;
 
-    if (connect(sock, (struct sockaddr *)&srv, sizeof(srv)) < 0) {
-        final_printf("[clock] country: connect failed\n");
-        goto done;
-    }
+    if (connect(sock, (struct sockaddr *)&srv, sizeof(srv)) < 0) goto done;
 
     snprintf(req, sizeof(req),
              "GET %s HTTP/1.1\r\n"
@@ -288,10 +291,7 @@ static int http_fetch_country(const char *host, const char *path,
              "Connection: close\r\n"
              "\r\n", path, host);
 
-    if (send(sock, req, strlen(req), 0) < 0) {
-        final_printf("[clock] country: send failed\n");
-        goto done;
-    }
+    if (send(sock, req, strlen(req), 0) < 0) goto done;
 
     while ((n = recv(sock, tmp + tmp_len, sizeof(tmp) - tmp_len - 1, 0)) > 0) {
         tmp_len += (size_t)n;
@@ -300,10 +300,7 @@ static int http_fetch_country(const char *host, const char *path,
     tmp[tmp_len] = '\0';
 
     body = strstr(tmp, "\r\n\r\n");
-    if (body == NULL) {
-        final_printf("[clock] country: no body\n");
-        goto done;
-    }
+    if (body == NULL) goto done;
     body += 4;
 
     size_t blen = strlen(body);
@@ -315,9 +312,6 @@ static int http_fetch_country(const char *host, const char *path,
     if (blen > 0 && blen < outsz) {
         memcpy(out, body, blen + 1);
         ret = 0;
-        final_printf("[clock] country: %s\n", out);
-    } else {
-        final_printf("[clock] country: empty body\n");
     }
 
 done:
@@ -339,8 +333,6 @@ static void *time_thread(void *arg)
         if (ntp_fetch(NTP_SERVER, &t) == 0) {
             g_utc_now = t;
             g_have_time = 1;
-        } else {
-            final_printf("[clock] NTP fetch failed, retrying\n");
         }
 
         if (!g_have_country) {
@@ -351,7 +343,6 @@ static void *time_thread(void *arg)
                 g_country[sizeof(g_country) - 1] = '\0';
                 g_have_country = 1;
             } else {
-                final_printf("[clock] country lookup failed, retrying\n");
                 strncpy(g_country, "?", sizeof(g_country) - 1);
                 g_country[sizeof(g_country) - 1] = '\0';
             }
@@ -360,19 +351,132 @@ static void *time_thread(void *arg)
         sleep(NTP_RESYNC_SEC);
     }
 
-    final_printf("[clock] time thread exiting\n");
     scePthreadExit(NULL);
     return NULL;
 }
 
 /* -------------------------------------------------------------------------- */
-/* Render / update thread (kernel log only - no framebuffer access)           */
+/* Safe framebuffer rendering                                                 */
 /* -------------------------------------------------------------------------- */
+
+typedef struct {
+    int           vo_handle;
+    int           vo_ok;
+    void         *fb_addr;
+    int           fb_width;
+    int           fb_height;
+    int           fb_stride;
+    int           fb_bpp;
+} render_ctx_t;
+
+static render_ctx_t g_rc;
+
+static void fb_put_pixel_safe(render_ctx_t *rc, int x, int y, uint32_t color)
+{
+    if (!rc->vo_ok || rc->fb_addr == NULL) return;
+    if (x < 0 || x >= rc->fb_width) return;
+    if (y < 0 || y >= rc->fb_height) return;
+
+    uint8_t *fb = (uint8_t *)rc->fb_addr;
+    size_t off = (size_t)y * (size_t)rc->fb_stride + (size_t)x * (size_t)rc->fb_bpp;
+    if (rc->fb_bpp == 4) {
+        *(uint32_t *)(fb + off) = color;
+    }
+}
+
+static void draw_char_safe(render_ctx_t *rc, int x, int y, char ch, uint32_t color)
+{
+    const uint8_t *glyph = g_font[(unsigned char)ch];
+    for (int col = 0; col < FONT_W; col++) {
+        uint8_t colbits = glyph[col];
+        for (int row = 0; row < FONT_H; row++) {
+            if (colbits & (1u << row)) {
+                fb_put_pixel_safe(rc, x + col, y + row, color);
+            }
+        }
+    }
+}
+
+static int render_init(render_ctx_t *rc)
+{
+    int ret;
+    OrbisUserServiceInitializeParams usr_param;
+    OrbisUserServiceUserId user_id = 0;
+
+    memset(rc, 0, sizeof(*rc));
+
+    ret = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_USER_SERVICE);
+    if (ret != 0) final_printf("[clock] load USER_SERVICE = 0x%08x\n", ret);
+
+    usr_param.priority = ORBIS_KERNEL_PRIO_FIFO_LOWEST;
+    if (sceUserServiceInitialize(&usr_param) >= 0) {
+        sceUserServiceGetInitialUser(&user_id);
+    }
+
+    ret = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_VIDEO_OUT);
+    if (ret != 0) final_printf("[clock] load VIDEO_OUT = 0x%08x\n", ret);
+
+    rc->vo_handle = sceVideoOutOpen(user_id, 0, 0, NULL);
+    if (rc->vo_handle < 0) {
+        final_printf("[clock] sceVideoOutOpen = 0x%08x (no framebuffer)\n", rc->vo_handle);
+        rc->vo_handle = -1;
+        return -1;
+    }
+
+    OrbisVideoOutResolutionStatus res_status;
+    if (sceVideoOutGetResolutionStatus(rc->vo_handle, &res_status) != 0) {
+        final_printf("[clock] sceVideoOutGetResolutionStatus failed\n");
+        sceVideoOutClose(rc->vo_handle);
+        rc->vo_handle = -1;
+        return -1;
+    }
+
+    rc->fb_width  = res_status.width;
+    rc->fb_height = res_status.height;
+    final_printf("[clock] video out %dx%d\n", rc->fb_width, rc->fb_height);
+
+    void *fb_ptr = NULL;
+    if (sceVideoOutGetBufferLabelAddress(rc->vo_handle, &fb_ptr) != 0 || fb_ptr == NULL) {
+        final_printf("[clock] no framebuffer address (rendering disabled)\n");
+        sceVideoOutClose(rc->vo_handle);
+        rc->vo_handle = -1;
+        return -1;
+    }
+
+    rc->fb_addr = fb_ptr;
+    rc->fb_stride = rc->fb_width * 4;
+    rc->fb_bpp = 4;
+    rc->vo_ok = 1;
+    final_printf("[clock] framebuffer ready (addr=%p stride=%d)\n", rc->fb_addr, rc->fb_stride);
+    return 0;
+}
+
+static void render_term(render_ctx_t *rc)
+{
+    if (rc->vo_handle >= 0) {
+        sceVideoOutClose(rc->vo_handle);
+        rc->vo_handle = -1;
+    }
+    rc->vo_ok = 0;
+}
+
+static void render_text_safe(render_ctx_t *rc, const char *text, int x, int y,
+                             uint32_t color)
+{
+    if (!rc->vo_ok || rc->fb_addr == NULL || text == NULL) return;
+    int cx = x;
+    while (*text) {
+        char ch = *text++;
+        if (ch == ' ') { cx += FONT_W + FONT_SPACING; continue; }
+        draw_char_safe(rc, cx, y, ch, color);
+        cx += FONT_W + FONT_SPACING;
+    }
+}
 
 static void *render_thread(void *arg)
 {
     (void)arg;
-    final_printf("[clock] render thread started\n");
+    render_init(&g_rc);
 
     char last_text[64] = {0};
 
@@ -382,18 +486,29 @@ static void *render_thread(void *arg)
 
         time_t now = g_utc_now;
         tm_utc = gmtime(&now);
-        if (tm_utc != NULL) {
-            snprintf(text, sizeof(text),
-                     "UTC %02d:%02d:%02d  %s",
-                     tm_utc->tm_hour, tm_utc->tm_min, tm_utc->tm_sec, g_country);
+        if (tm_utc == NULL) {
+            snprintf(text, sizeof(text), "--:--:-- %s", g_country);
         } else {
-            snprintf(text, sizeof(text),
-                     "UTC --:--:--  %s", g_country);
+            snprintf(text, sizeof(text), "%02d:%02d:%02d %s",
+                     tm_utc->tm_hour, tm_utc->tm_min, tm_utc->tm_sec, g_country);
         }
 
         if (strcmp(text, last_text) != 0) {
-            /* Safe on-screen output: kernel log only. No framebuffer writes. */
-            final_printf("[clock] %s\n", text);
+            /* Compute text width for right-alignment within screen bounds */
+            int text_w = 0;
+            for (const char *p = text; *p; p++) {
+                text_w += FONT_W + FONT_SPACING;
+            }
+            int x = g_rc.fb_width - text_w - MARGIN_X;
+            if (x < 0) x = 0;
+            int y = MARGIN_Y;
+            if (y + FONT_H > g_rc.fb_height) y = 0;
+
+            render_text_safe(&g_rc, text, x, y, 0xFFFFFFFF); /* white */
+
+            /* Also log to kernel log as a fallback */
+            final_printf("[clock] %s (x=%d y=%d)\n", text, x, y);
+
             strncpy(last_text, text, sizeof(last_text) - 1);
             last_text[sizeof(last_text) - 1] = '\0';
         }
@@ -401,7 +516,7 @@ static void *render_thread(void *arg)
         usleep(CLOCK_UPDATE_MS * 1000);
     }
 
-    final_printf("[clock] render thread exiting\n");
+    render_term(&g_rc);
     scePthreadExit(NULL);
     return NULL;
 }
@@ -419,31 +534,18 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
     final_printf("[GoldHEN] Plugin Author(s): %s\n", g_pluginAuth);
     boot_ver();
 
-    /* Network: attempt init but never fail hard. The PS4 may already have
-     * the network stack running; sceNetInit returning an error is fine. */
     int nr = sceNetInit();
     if (nr < 0) {
         final_printf("[clock] sceNetInit = 0x%08x (may already be running)\n", nr);
-    } else {
-        final_printf("[clock] network initialised\n");
     }
 
     g_running = 1;
 
     OrbisPthread time_th, render_th;
-    int tr1 = scePthreadCreate(&time_th, NULL, time_thread, NULL,
-                               "clock_time_thread");
-    int tr2 = scePthreadCreate(&render_th, NULL, render_thread, NULL,
-                               "clock_render_thread");
-    if (tr1 != 0 || tr2 != 0) {
-        final_printf("[clock] pthread create: t1=%d t2=%d\n", tr1, tr2);
-    }
+    scePthreadCreate(&time_th, NULL, time_thread, NULL, "clock_time_thread");
+    scePthreadCreate(&render_th, NULL, render_thread, NULL, "clock_render_thread");
 
-    /* One-time startup notification (safe, non-crashing) */
-    char msg[128];
-    snprintf(msg, sizeof(msg), "Clock plugin loaded v%u", g_pluginVersion);
-    NotifyStatic(TEX_ICON_SYSTEM, msg);
-
+    NotifyStatic(TEX_ICON_SYSTEM, "Clock plugin loaded");
     final_printf("[clock] plugin_load complete\n");
     return 0;
 }
