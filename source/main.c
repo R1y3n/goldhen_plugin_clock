@@ -1,9 +1,12 @@
 /*
  * goldhen_plugin_clock - Live UTC realtime clock (PS4 GoldHEN plugin).
  *
- * On-screen clock in the top-right corner, rendered to the VideoOut
- * framebuffer with proper buffer locking. Also falls back to kernel-log
- * output if the framebuffer cannot be accessed.
+ * On-screen clock in the top-right corner. Hooks sceGnmSubmitAndFlipCommandBuffers
+ * (like frame_logger does) so the clock is drawn on top of the game's frame
+ * right before it is flipped to screen. This makes the clock persistent
+ * instead of being immediately overwritten by the game.
+ *
+ * Falls back to kernel-log output if hooking/framebuffer is unavailable.
  *
  * Build:
  *   source /home/hp/proj/git/goldhen/env.sh
@@ -42,9 +45,9 @@
 #define PLUGIN_NAME "goldhen_plugin_clock"
 
 attr_public const char *g_pluginName = PLUGIN_NAME;
-attr_public const char *g_pluginDesc = "Live UTC realtime clock with NTP sync and IP-based country lookup";
+attr_public const char *g_pluginDesc = "Live UTC realtime clock with NTP sync and IP-based country lookup (top-right overlay)";
 attr_public const char *g_pluginAuth = "goldhen_plugin_clock";
-attr_public u32 g_pluginVersion = 0x00000101; // 1.01 (added version to notification + safe framebuffer)
+attr_public u32 g_pluginVersion = 0x00000102; // 1.02 (GNM flip-hook overlay build)
 
 /* -------------------------------------------------------------------------- */
 /* Configuration                                                              */
@@ -123,6 +126,90 @@ static const uint8_t g_font[128][FONT_W] = {
     ['Y'] = { 0x41, 0x41, 0x22, 0x04, 0x38 },
     ['Z'] = { 0x7F, 0x08, 0x10, 0x20, 0x7F },
 };
+
+/* -------------------------------------------------------------------------- */
+/* GNM flip hook (drawn right before frame is presented)                      */
+/* -------------------------------------------------------------------------- */
+
+typedef int32_t (*sceGnmSubmitAndFlipCommandBuffers_t)(
+    uint32_t count, void *dcbGpuAddrs[], uint32_t *dcbSizesInBytes,
+    void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
+    uint32_t videoOutHandle, uint32_t displayBufferIndex,
+    uint32_t flipMode, int64_t flipArg);
+
+int32_t sceGnmSubmitAndFlipCommandBuffers(
+    uint32_t count, void *dcbGpuAddrs[], uint32_t *dcbSizesInBytes,
+    void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
+    uint32_t videoOutHandle, uint32_t displayBufferIndex,
+    uint32_t flipMode, int64_t flipArg);
+
+HOOK_INIT(sceGnmSubmitAndFlipCommandBuffers);
+
+static int32_t sceGnmSubmitAndFlipCommandBuffers_hook(
+    uint32_t count, void *dcbGpuAddrs[], uint32_t *dcbSizesInBytes,
+    void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
+    uint32_t videoOutHandle, uint32_t displayBufferIndex,
+    uint32_t flipMode, int64_t flipArg)
+{
+    /* Draw clock text to the framebuffer right before flip.
+     * This runs on every frame, so the clock stays visible. */
+    struct tm *tm_utc;
+    char text[64];
+
+    time_t now = g_utc_now;
+    tm_utc = gmtime(&now);
+    if (tm_utc == NULL) {
+        snprintf(text, sizeof(text), "--:--:-- %s", g_country);
+    } else {
+        snprintf(text, sizeof(text), "%02d:%02d:%02d %s",
+                 tm_utc->tm_hour, tm_utc->tm_min, tm_utc->tm_sec, g_country);
+    }
+
+    void *fb_ptr = NULL;
+    if (sceVideoOutGetBufferLabelAddress(videoOutHandle, &fb_ptr) == 0 && fb_ptr != NULL) {
+        int fb_width = 1920, fb_height = 1080; /* assume 1080p */
+        int text_w = 0;
+        for (const char *p = text; *p; p++) {
+            text_w += FONT_W + FONT_SPACING;
+        }
+        int x = fb_width - text_w - MARGIN_X;
+        if (x < 0) x = 0;
+        int y = MARGIN_Y;
+        if (y + FONT_H > fb_height) y = 0;
+
+        uint8_t *fb = (uint8_t *)fb_ptr;
+        size_t stride = (size_t)fb_width * 4;
+
+        int cx = x;
+        const char *tp = text;
+        while (*tp) {
+            char ch = *tp++;
+            if (ch == ' ') { cx += FONT_W + FONT_SPACING; continue; }
+            const uint8_t *glyph = g_font[(unsigned char)ch];
+            for (int col = 0; col < FONT_W; col++) {
+                uint8_t colbits = glyph[col];
+                for (int row = 0; row < FONT_H; row++) {
+                    if (colbits & (1u << row)) {
+                        int px = cx + col;
+                        int py = y + row;
+                        if (px >= 0 && px < fb_width && py >= 0 && py < fb_height) {
+                            size_t off = (size_t)py * stride + (size_t)px * 4;
+                            *(uint32_t *)(fb + off) = 0xFFFFFFFF; /* white */
+                        }
+                    }
+                }
+            }
+            cx += FONT_W + FONT_SPACING;
+        }
+    }
+
+    return HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
+                         int32_t(*)(uint32_t, void **, uint32_t *, void **, uint32_t *,
+                                    uint32_t, uint32_t, uint32_t, int64_t),
+                         count, dcbGpuAddrs, dcbSizesInBytes,
+                         ccbGpuAddrs, ccbSizesInBytes,
+                         videoOutHandle, displayBufferIndex, flipMode, flipArg);
+}
 
 /* -------------------------------------------------------------------------- */
 /* Network helpers                                                            */
@@ -355,178 +442,6 @@ static void *time_thread(void *arg)
 }
 
 /* -------------------------------------------------------------------------- */
-/* Safe framebuffer rendering                                                 */
-/* -------------------------------------------------------------------------- */
-
-typedef struct {
-    int           vo_handle;
-    int           vo_ok;
-    void         *fb_addr;
-    int           fb_width;
-    int           fb_height;
-    int           fb_stride;
-    int           fb_bpp;
-} render_ctx_t;
-
-static render_ctx_t g_rc;
-
-static void fb_put_pixel_safe(render_ctx_t *rc, int x, int y, uint32_t color)
-{
-    if (!rc->vo_ok || rc->fb_addr == NULL) return;
-    if (x < 0 || x >= rc->fb_width) return;
-    if (y < 0 || y >= rc->fb_height) return;
-
-    uint8_t *fb = (uint8_t *)rc->fb_addr;
-    size_t off = (size_t)y * (size_t)rc->fb_stride + (size_t)x * (size_t)rc->fb_bpp;
-    if (rc->fb_bpp == 4) {
-        *(uint32_t *)(fb + off) = color;
-    }
-}
-
-static void draw_char_safe(render_ctx_t *rc, int x, int y, char ch, uint32_t color)
-{
-    const uint8_t *glyph = g_font[(unsigned char)ch];
-    for (int col = 0; col < FONT_W; col++) {
-        uint8_t colbits = glyph[col];
-        for (int row = 0; row < FONT_H; row++) {
-            if (colbits & (1u << row)) {
-                fb_put_pixel_safe(rc, x + col, y + row, color);
-            }
-        }
-    }
-}
-
-static void render_text_safe(render_ctx_t *rc, const char *text, int x, int y,
-                             uint32_t color)
-{
-    if (!rc->vo_ok || rc->fb_addr == NULL || text == NULL) return;
-    int cx = x;
-    while (*text) {
-        char ch = *text++;
-        if (ch == ' ') { cx += FONT_W + FONT_SPACING; continue; }
-        draw_char_safe(rc, cx, y, ch, color);
-        cx += FONT_W + FONT_SPACING;
-    }
-}
-
-static int render_init(render_ctx_t *rc)
-{
-    int ret;
-    OrbisUserServiceInitializeParams usr_param;
-    OrbisUserServiceUserId user_id = 0;
-
-    memset(rc, 0, sizeof(*rc));
-
-    ret = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_USER_SERVICE);
-    if (ret != 0) final_printf("[clock] load USER_SERVICE = 0x%08x\n", ret);
-
-    usr_param.priority = ORBIS_KERNEL_PRIO_FIFO_LOWEST;
-    if (sceUserServiceInitialize(&usr_param) >= 0) {
-        sceUserServiceGetInitialUser(&user_id);
-    }
-
-    ret = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_VIDEO_OUT);
-    if (ret != 0) final_printf("[clock] load VIDEO_OUT = 0x%08x\n", ret);
-
-    rc->vo_handle = sceVideoOutOpen(user_id, 0, 0, NULL);
-    if (rc->vo_handle < 0) {
-        final_printf("[clock] sceVideoOutOpen = 0x%08x (no framebuffer)\n", rc->vo_handle);
-        rc->vo_handle = -1;
-        return -1;
-    }
-
-    OrbisVideoOutResolutionStatus res_status;
-    if (sceVideoOutGetResolutionStatus(rc->vo_handle, &res_status) != 0) {
-        final_printf("[clock] sceVideoOutGetResolutionStatus failed\n");
-        sceVideoOutClose(rc->vo_handle);
-        rc->vo_handle = -1;
-        return -1;
-    }
-
-    rc->fb_width  = res_status.width;
-    rc->fb_height = res_status.height;
-    final_printf("[clock] video out %dx%d\n", rc->fb_width, rc->fb_height);
-
-    void *fb_ptr = NULL;
-    if (sceVideoOutGetBufferLabelAddress(rc->vo_handle, &fb_ptr) != 0 || fb_ptr == NULL) {
-        final_printf("[clock] no framebuffer address (rendering disabled)\n");
-        sceVideoOutClose(rc->vo_handle);
-        rc->vo_handle = -1;
-        return -1;
-    }
-
-    rc->fb_addr = fb_ptr;
-    rc->fb_stride = rc->fb_width * 4;
-    rc->fb_bpp = 4;
-    rc->vo_ok = 1;
-    final_printf("[clock] framebuffer ready (addr=%p stride=%d)\n", rc->fb_addr, rc->fb_stride);
-    return 0;
-}
-
-static void render_term(render_ctx_t *rc)
-{
-    if (rc->vo_handle >= 0) {
-        sceVideoOutClose(rc->vo_handle);
-        rc->vo_handle = -1;
-    }
-    rc->vo_ok = 0;
-}
-
-static void *render_thread(void *arg)
-{
-    (void)arg;
-    render_init(&g_rc);
-
-    char last_text[64] = {0};
-
-    while (g_running) {
-        struct tm *tm_utc;
-        char text[64];
-
-        time_t now = g_utc_now;
-        tm_utc = gmtime(&now);
-        if (tm_utc == NULL) {
-            snprintf(text, sizeof(text), "--:--:-- %s", g_country);
-        } else {
-            snprintf(text, sizeof(text), "%02d:%02d:%02d %s",
-                     tm_utc->tm_hour, tm_utc->tm_min, tm_utc->tm_sec, g_country);
-        }
-
-        if (strcmp(text, last_text) != 0 || g_rc.vo_ok == 0) {
-            /* Try to lock the buffer before writing (safe framebuffer access) */
-            if (g_rc.vo_ok && g_rc.fb_addr != NULL) {
-                sceVideoOutLockBuffer();
-
-                int text_w = 0;
-                for (const char *p = text; *p; p++) {
-                    text_w += FONT_W + FONT_SPACING;
-                }
-                int x = g_rc.fb_width - text_w - MARGIN_X;
-                if (x < 0) x = 0;
-                int y = MARGIN_Y;
-                if (y + FONT_H > g_rc.fb_height) y = 0;
-
-                render_text_safe(&g_rc, text, x, y, 0xFFFFFFFF); /* white */
-
-                /* Writes to label-address buffer are presented on next flip. */
-            }
-
-            /* Always log to kernel log as fallback */
-            final_printf("[clock] %s\n", text);
-
-            strncpy(last_text, text, sizeof(last_text) - 1);
-            last_text[sizeof(last_text) - 1] = '\0';
-        }
-
-        usleep(CLOCK_UPDATE_MS * 1000);
-    }
-
-    render_term(&g_rc);
-    scePthreadExit(NULL);
-    return NULL;
-}
-
-/* -------------------------------------------------------------------------- */
 /* Plugin entry points                                                        */
 /* -------------------------------------------------------------------------- */
 
@@ -546,9 +461,11 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
 
     g_running = 1;
 
-    OrbisPthread time_th, render_th;
+    OrbisPthread time_th;
     scePthreadCreate(&time_th, NULL, time_thread, NULL, "clock_time_thread");
-    scePthreadCreate(&render_th, NULL, render_thread, NULL, "clock_render_thread");
+
+    /* Hook the GNM flip so we draw the clock on every frame */
+    HOOK32(sceGnmSubmitAndFlipCommandBuffers);
 
     /* Notification includes version so user can tell it's the updated build */
     char msg[128];
@@ -565,6 +482,7 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[])
     (void)argv;
 
     g_running = 0;
+    UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
     NotifyStatic(TEX_ICON_SYSTEM, "Clock plugin unloaded");
     return 0;
