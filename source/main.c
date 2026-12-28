@@ -1,12 +1,9 @@
 /*
  * goldhen_plugin_clock - Live UTC realtime clock (PS4 GoldHEN plugin).
  *
- * On-screen clock in the top-right corner. Hooks sceGnmSubmitAndFlipCommandBuffers
- * (like frame_logger does) so the clock is drawn on top of the game's frame
- * right before it is flipped to screen. This makes the clock persistent
- * instead of being immediately overwritten by the game.
- *
- * Falls back to kernel-log output if hooking/framebuffer is unavailable.
+ * On-screen clock in the top-right corner. Hooks sceVideoOutRegisterBuffers to
+ * learn where the game's display buffers are, then a draw thread writes into
+ * the buffer being scanned out, right after each vblank.
  *
  * Build:
  *   source /home/hp/proj/git/goldhen/env.sh
@@ -47,7 +44,7 @@
 attr_public const char *g_pluginName = PLUGIN_NAME;
 attr_public const char *g_pluginDesc = "Live UTC realtime clock with NTP sync and IP-based country lookup (top-right overlay)";
 attr_public const char *g_pluginAuth = "goldhen_plugin_clock";
-attr_public u32 g_pluginVersion = 0x00000102; // 1.02 (GNM flip-hook overlay build)
+attr_public u32 g_pluginVersion = 0x00000103; // 1.03 (VideoOut buffer overlay)
 
 /* -------------------------------------------------------------------------- */
 /* Configuration                                                              */
@@ -60,23 +57,44 @@ attr_public u32 g_pluginVersion = 0x00000102; // 1.02 (GNM flip-hook overlay bui
 
 #define IP_API_HOST   "ip-api.com"
 #define IP_API_PORT      80
-#define IP_API_PATH    "/country"
+#define IP_API_PATH    "/line/?fields=countryCode"
 
-#define CLOCK_UPDATE_MS  500
+#define RETRY_SEC        10
 #define NTP_RESYNC_SEC  1800
 
-#define MARGIN_X 12
-#define MARGIN_Y 12
+#define MARGIN_X 24
+#define MARGIN_Y 24
+#define MAX_BUFFERS 16
+
+/* The PS4 kernel is FreeBSD: force its socket option values. */
+#undef SOL_SOCKET
+#undef SO_RCVTIMEO
+#undef SO_SNDTIMEO
+#define SOL_SOCKET  0xffff
+#define SO_SNDTIMEO 0x1005
+#define SO_RCVTIMEO 0x1006
 
 /* -------------------------------------------------------------------------- */
 /* Shared clock state                                                         */
 /* -------------------------------------------------------------------------- */
 
 static volatile int g_running = 1;
-static time_t g_utc_now = 0;
-static int g_have_time = 0;
+static volatile int64_t g_time_offset = 0; /* UTC minus process uptime, seconds */
+static volatile int g_have_time = 0;
 static char g_country[16] = "?";
 static int g_have_country = 0;
+
+static OrbisPthread g_time_th;
+static OrbisPthread g_draw_th;
+static int g_time_started = 0;
+static int g_draw_started = 0;
+
+/* Display buffers captured from the game (guarded by g_lock) */
+static OrbisPthreadMutex g_lock;
+static void *g_buf[MAX_BUFFERS];
+static int g_buf_group[MAX_BUFFERS];
+static OrbisVideoOutBufferAttribute g_attr;
+static int g_video_handle = -1;
 
 /* -------------------------------------------------------------------------- */
 /* Bitmap font (5x7, bit0 = top row)                                          */
@@ -88,127 +106,262 @@ static int g_have_country = 0;
 
 static const uint8_t g_font[128][FONT_W] = {
     [' '] = { 0x00, 0x00, 0x00, 0x00, 0x00 },
-    ['0'] = { 0x3E, 0x41, 0x41, 0x41, 0x3E },
-    ['1'] = { 0x00, 0x00, 0x00, 0x00, 0x7F },
-    ['2'] = { 0x30, 0x49, 0x49, 0x49, 0x06 },
-    ['3'] = { 0x20, 0x41, 0x41, 0x49, 0x36 },
-    ['4'] = { 0x07, 0x05, 0x05, 0x7D, 0x05 },
-    ['5'] = { 0x7C, 0x40, 0x40, 0x40, 0x3C },
-    ['6'] = { 0x3C, 0x40, 0x40, 0x40, 0x3C },
-    ['7'] = { 0x40, 0x40, 0x40, 0x40, 0x7F },
-    ['8'] = { 0x3E, 0x41, 0x41, 0x41, 0x3E },
-    ['9'] = { 0x3E, 0x41, 0x41, 0x41, 0x3E },
-    [':'] = { 0x00, 0x24, 0x24, 0x00, 0x00 },
-    ['A'] = { 0x3E, 0x41, 0x41, 0x7F, 0x41 },
-    ['B'] = { 0x7F, 0x41, 0x41, 0x41, 0x3E },
-    ['C'] = { 0x3E, 0x40, 0x40, 0x40, 0x3E },
-    ['D'] = { 0x7F, 0x40, 0x40, 0x40, 0x3E },
-    ['E'] = { 0x7F, 0x40, 0x40, 0x40, 0x40 },
-    ['F'] = { 0x7F, 0x40, 0x40, 0x40, 0x40 },
-    ['G'] = { 0x3E, 0x40, 0x40, 0x4F, 0x3E },
-    ['H'] = { 0x41, 0x41, 0x41, 0x7F, 0x41 },
-    ['I'] = { 0x7F, 0x00, 0x00, 0x00, 0x7F },
-    ['J'] = { 0x01, 0x01, 0x01, 0x41, 0x3E },
-    ['K'] = { 0x41, 0x42, 0x44, 0x48, 0x70 },
-    ['L'] = { 0x40, 0x40, 0x40, 0x40, 0x7F },
-    ['M'] = { 0x41, 0x63, 0x55, 0x49, 0x41 },
-    ['N'] = { 0x41, 0x43, 0x45, 0x49, 0x41 },
+    ['0'] = { 0x3E, 0x51, 0x49, 0x45, 0x3E },
+    ['1'] = { 0x00, 0x42, 0x7F, 0x40, 0x00 },
+    ['2'] = { 0x42, 0x61, 0x51, 0x49, 0x46 },
+    ['3'] = { 0x21, 0x41, 0x45, 0x4B, 0x31 },
+    ['4'] = { 0x18, 0x14, 0x12, 0x7F, 0x10 },
+    ['5'] = { 0x27, 0x45, 0x45, 0x45, 0x39 },
+    ['6'] = { 0x3C, 0x4A, 0x49, 0x49, 0x30 },
+    ['7'] = { 0x01, 0x71, 0x09, 0x05, 0x03 },
+    ['8'] = { 0x36, 0x49, 0x49, 0x49, 0x36 },
+    ['9'] = { 0x06, 0x49, 0x49, 0x29, 0x1E },
+    [':'] = { 0x00, 0x36, 0x36, 0x00, 0x00 },
+    ['-'] = { 0x08, 0x08, 0x08, 0x08, 0x08 },
+    ['?'] = { 0x02, 0x01, 0x51, 0x09, 0x06 },
+    ['A'] = { 0x7E, 0x11, 0x11, 0x11, 0x7E },
+    ['B'] = { 0x7F, 0x49, 0x49, 0x49, 0x36 },
+    ['C'] = { 0x3E, 0x41, 0x41, 0x41, 0x22 },
+    ['D'] = { 0x7F, 0x41, 0x41, 0x22, 0x1C },
+    ['E'] = { 0x7F, 0x49, 0x49, 0x49, 0x41 },
+    ['F'] = { 0x7F, 0x09, 0x09, 0x09, 0x01 },
+    ['G'] = { 0x3E, 0x41, 0x49, 0x49, 0x7A },
+    ['H'] = { 0x7F, 0x08, 0x08, 0x08, 0x7F },
+    ['I'] = { 0x00, 0x41, 0x7F, 0x41, 0x00 },
+    ['J'] = { 0x20, 0x40, 0x41, 0x3F, 0x01 },
+    ['K'] = { 0x7F, 0x08, 0x14, 0x22, 0x41 },
+    ['L'] = { 0x7F, 0x40, 0x40, 0x40, 0x40 },
+    ['M'] = { 0x7F, 0x02, 0x0C, 0x02, 0x7F },
+    ['N'] = { 0x7F, 0x04, 0x08, 0x10, 0x7F },
     ['O'] = { 0x3E, 0x41, 0x41, 0x41, 0x3E },
-    ['P'] = { 0x7F, 0x41, 0x41, 0x41, 0x3E },
-    ['Q'] = { 0x3E, 0x41, 0x41, 0x41, 0x3E },
-    ['R'] = { 0x7F, 0x41, 0x41, 0x41, 0x3E },
-    ['S'] = { 0x3E, 0x41, 0x41, 0x41, 0x3E },
-    ['T'] = { 0x40, 0x40, 0x40, 0x40, 0x7F },
-    ['U'] = { 0x41, 0x41, 0x41, 0x41, 0x3E },
-    ['V'] = { 0x41, 0x41, 0x41, 0x41, 0x3E },
-    ['W'] = { 0x41, 0x41, 0x55, 0x63, 0x41 },
-    ['X'] = { 0x41, 0x41, 0x22, 0x41, 0x41 },
-    ['Y'] = { 0x41, 0x41, 0x22, 0x04, 0x38 },
-    ['Z'] = { 0x7F, 0x08, 0x10, 0x20, 0x7F },
+    ['P'] = { 0x7F, 0x09, 0x09, 0x09, 0x06 },
+    ['Q'] = { 0x3E, 0x41, 0x51, 0x21, 0x5E },
+    ['R'] = { 0x7F, 0x09, 0x19, 0x29, 0x46 },
+    ['S'] = { 0x46, 0x49, 0x49, 0x49, 0x31 },
+    ['T'] = { 0x01, 0x01, 0x7F, 0x01, 0x01 },
+    ['U'] = { 0x3F, 0x40, 0x40, 0x40, 0x3F },
+    ['V'] = { 0x1F, 0x20, 0x40, 0x20, 0x1F },
+    ['W'] = { 0x3F, 0x40, 0x38, 0x40, 0x3F },
+    ['X'] = { 0x63, 0x14, 0x08, 0x14, 0x63 },
+    ['Y'] = { 0x07, 0x08, 0x70, 0x08, 0x07 },
+    ['Z'] = { 0x61, 0x51, 0x49, 0x45, 0x43 },
 };
 
 /* -------------------------------------------------------------------------- */
-/* GNM flip hook (drawn right before frame is presented)                      */
+/* Drawing                                                                    */
 /* -------------------------------------------------------------------------- */
 
-typedef int32_t (*sceGnmSubmitAndFlipCommandBuffers_t)(
-    uint32_t count, void *dcbGpuAddrs[], uint32_t *dcbSizesInBytes,
-    void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
-    uint32_t videoOutHandle, uint32_t displayBufferIndex,
-    uint32_t flipMode, int64_t flipArg);
-
-int32_t sceGnmSubmitAndFlipCommandBuffers(
-    uint32_t count, void *dcbGpuAddrs[], uint32_t *dcbSizesInBytes,
-    void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
-    uint32_t videoOutHandle, uint32_t displayBufferIndex,
-    uint32_t flipMode, int64_t flipArg);
-
-HOOK_INIT(sceGnmSubmitAndFlipCommandBuffers);
-
-static int32_t sceGnmSubmitAndFlipCommandBuffers_hook(
-    uint32_t count, void *dcbGpuAddrs[], uint32_t *dcbSizesInBytes,
-    void *ccbGpuAddrs[], uint32_t *ccbSizesInBytes,
-    uint32_t videoOutHandle, uint32_t displayBufferIndex,
-    uint32_t flipMode, int64_t flipArg)
+/* Byte offset of pixel (x, y) in the base-PS4 tiled display layout
+ * (Display2DThin, 32bpp: 8 pipes, 16 banks, 128x64 macro tile).
+ * Math follows shadPS4's host_shaders/tiling.comp. */
+static size_t tiled_offset(uint32_t x, uint32_t y, uint32_t pitch)
 {
-    /* Draw clock text to the framebuffer right before flip.
-     * This runs on every frame, so the clock stays visible. */
-    struct tm *tm_utc;
+    uint32_t pixel = (x & 1) | (x & 2) | ((y & 1) << 2) | ((x & 4) << 1) |
+                     ((y & 2) << 3) | ((y & 4) << 3);
+    uint32_t total = ((y / 64) * (pitch / 128) + x / 128) * 256 + pixel * 4;
+
+    uint32_t tx = x / 8, ty = y / 8;
+    uint32_t pipe = ((tx ^ ty ^ (tx >> 1)) & 1) |
+                    ((((tx >> 1) ^ (ty >> 1)) & 1) << 1) |
+                    ((((tx >> 2) ^ (ty >> 2)) & 1) << 2);
+
+    uint32_t bx = x / 64;
+    uint32_t bank = ((bx ^ (ty >> 3)) & 1) |
+                    ((((bx >> 1) ^ (ty >> 2) ^ (ty >> 3)) & 1) << 1) |
+                    ((((bx >> 2) ^ (ty >> 1)) & 1) << 2) |
+                    ((((bx >> 3) ^ ty) & 1) << 3);
+
+    return (size_t)(total & 0xFF) | ((size_t)pipe << 8) | ((size_t)bank << 11) |
+           ((size_t)(total >> 8) << 15);
+}
+
+static uint32_t buffer_pitch(const OrbisVideoOutBufferAttribute *a)
+{
+    uint32_t pitch = a->pixelPitch ? a->pixelPitch : a->width;
+    if (a->tmode == ORBIS_VIDEO_OUT_TILING_MODE_TILE) pitch = (pitch + 127) & ~127u;
+    return pitch;
+}
+
+static int text_scale(uint32_t width)
+{
+    return width >= 640 ? (int)(width / 640) : 1;
+}
+
+/* Makes sure the CPU may write the rows we draw on. Without this, a buffer
+ * mapped GPU-only would crash the game on the first pixel. */
+static int make_writable(void *buf, const OrbisVideoOutBufferAttribute *a)
+{
+    uint32_t rows = MARGIN_Y + (FONT_H + 2) * text_scale(a->width);
+    rows = (rows + 63) & ~63u;
+
+    uintptr_t addr = (uintptr_t)buf;
+    uintptr_t last = addr + (size_t)buffer_pitch(a) * rows * 4;
+
+    while (addr < last) {
+        void *start = NULL, *end = NULL;
+        int32_t prot = 0;
+        if (sceKernelQueryMemoryProtection((void *)addr, &start, &end, &prot) != 0)
+            return -1;
+        uintptr_t stop = (uintptr_t)end < last ? (uintptr_t)end : last;
+        if (stop <= addr) return -1;
+        if (!(prot & 0x02)) {
+            uintptr_t page = addr & ~(uintptr_t)0x3FFF;
+            if (sceKernelMprotect((void *)page, stop - page, prot | 0x02) != 0)
+                return -1;
+        }
+        addr = stop;
+    }
+    return 0;
+}
+
+static void draw_clock(void *buf, const OrbisVideoOutBufferAttribute *a)
+{
     char text[64];
-
-    time_t now = g_utc_now;
-    tm_utc = gmtime(&now);
-    if (tm_utc == NULL) {
-        snprintf(text, sizeof(text), "--:--:-- %s", g_country);
+    if (g_have_time) {
+        int64_t now = g_time_offset + (int64_t)(sceKernelGetProcessTime() / 1000000);
+        snprintf(text, sizeof(text), "%02d:%02d:%02d UTC %s",
+                 (int)((now / 3600) % 24), (int)((now / 60) % 60), (int)(now % 60),
+                 g_country);
     } else {
-        snprintf(text, sizeof(text), "%02d:%02d:%02d %s",
-                 tm_utc->tm_hour, tm_utc->tm_min, tm_utc->tm_sec, g_country);
+        snprintf(text, sizeof(text), "--:--:-- UTC %s", g_country);
     }
 
-    void *fb_ptr = NULL;
-    if (sceVideoOutGetBufferLabelAddress(videoOutHandle, &fb_ptr) == 0 && fb_ptr != NULL) {
-        int fb_width = 1920, fb_height = 1080; /* assume 1080p */
-        int text_w = 0;
-        for (const char *p = text; *p; p++) {
-            text_w += FONT_W + FONT_SPACING;
-        }
-        int x = fb_width - text_w - MARGIN_X;
-        if (x < 0) x = 0;
-        int y = MARGIN_Y;
-        if (y + FONT_H > fb_height) y = 0;
+    int scale = text_scale(a->width);
+    int cell = FONT_W + FONT_SPACING;
+    int box_w = ((int)strlen(text) * cell + 1) * scale;
+    int box_h = (FONT_H + 2) * scale;
+    int x0 = (int)a->width - box_w - MARGIN_X;
+    if (x0 < 0 || MARGIN_Y + box_h > (int)a->height) return;
 
-        uint8_t *fb = (uint8_t *)fb_ptr;
-        size_t stride = (size_t)fb_width * 4;
-
-        int cx = x;
-        const char *tp = text;
-        while (*tp) {
-            char ch = *tp++;
-            if (ch == ' ') { cx += FONT_W + FONT_SPACING; continue; }
-            const uint8_t *glyph = g_font[(unsigned char)ch];
-            for (int col = 0; col < FONT_W; col++) {
-                uint8_t colbits = glyph[col];
-                for (int row = 0; row < FONT_H; row++) {
-                    if (colbits & (1u << row)) {
-                        int px = cx + col;
-                        int py = y + row;
-                        if (px >= 0 && px < fb_width && py >= 0 && py < fb_height) {
-                            size_t off = (size_t)py * stride + (size_t)px * 4;
-                            *(uint32_t *)(fb + off) = 0xFFFFFFFF; /* white */
-                        }
-                    }
-                }
+    uint32_t pitch = buffer_pitch(a);
+    for (int by = 0; by < box_h; by++) {
+        for (int bx = 0; bx < box_w; bx++) {
+            /* position inside the text, in font pixels (1px border) */
+            int fx = bx / scale - 1;
+            int fy = by / scale - 1;
+            uint32_t color = 0xC0000000; /* black in 8 and 10 bit formats */
+            if (fx >= 0 && fy >= 0 && fy < FONT_H && fx % cell < FONT_W &&
+                fx / cell < (int)strlen(text)) {
+                unsigned char ch = (unsigned char)text[fx / cell];
+                if (ch < 128 && (g_font[ch][fx % cell] & (1u << fy)))
+                    color = 0xFFFFFFFF; /* white */
             }
-            cx += FONT_W + FONT_SPACING;
+            uint32_t px = (uint32_t)(x0 + bx), py = (uint32_t)(MARGIN_Y + by);
+            size_t off = a->tmode == ORBIS_VIDEO_OUT_TILING_MODE_LINEAR
+                             ? ((size_t)py * pitch + px) * 4
+                             : tiled_offset(px, py, pitch);
+            *(volatile uint32_t *)((uint8_t *)buf + off) = color;
+        }
+    }
+    __asm__ volatile("sfence" ::: "memory"); /* flush write-combined memory */
+}
+
+/* -------------------------------------------------------------------------- */
+/* VideoOut hooks                                                             */
+/* -------------------------------------------------------------------------- */
+
+HOOK_INIT(sceVideoOutRegisterBuffers);
+HOOK_INIT(sceVideoOutUnregisterBuffers);
+
+static int32_t sceVideoOutRegisterBuffers_hook(
+    int32_t handle, int32_t startIndex, void *const *addresses,
+    int32_t bufferNum, const OrbisVideoOutBufferAttribute *attribute)
+{
+    int32_t ret = HOOK_CONTINUE(sceVideoOutRegisterBuffers,
+        int32_t(*)(int32_t, int32_t, void *const *, int32_t,
+                   const OrbisVideoOutBufferAttribute *),
+        handle, startIndex, addresses, bufferNum, attribute);
+
+    /* ret is the buffer group index; ignore failures and small side screens */
+    if (ret < 0 || !addresses || !attribute || attribute->width < 1280)
+        return ret;
+
+    uint32_t format = (uint32_t)attribute->format;
+    const char *problem = NULL;
+    if ((format >> 24) != 0x80 && (format >> 24) != 0x88)
+        problem = "Clock: unsupported pixel format 0x%08x";
+    else if (attribute->tmode == ORBIS_VIDEO_OUT_TILING_MODE_TILE &&
+             sceKernelIsNeoMode())
+        problem = "Clock: PS4 Pro mode tiling not supported (format 0x%08x)";
+
+    int failed = 0;
+    scePthreadMutexLock(&g_lock);
+    g_video_handle = handle;
+    g_attr = *attribute;
+    for (int i = 0; i < bufferNum; i++) {
+        int idx = startIndex + i;
+        if (idx < 0 || idx >= MAX_BUFFERS) continue;
+        g_buf[idx] = NULL;
+        g_buf_group[idx] = ret;
+        if (problem) continue;
+        if (make_writable(addresses[i], attribute) == 0) g_buf[idx] = addresses[i];
+        else failed = 1;
+    }
+    scePthreadMutexUnlock(&g_lock);
+
+    if (problem) Notify(TEX_ICON_SYSTEM, problem, format);
+    else if (failed) Notify(TEX_ICON_SYSTEM, "Clock: cannot write to video buffer");
+    else Notify(TEX_ICON_SYSTEM, "Clock: got video buffers %ux%u %s",
+                attribute->width, attribute->height,
+                attribute->tmode ? "linear" : "tiled");
+    return ret;
+}
+
+static int32_t sceVideoOutUnregisterBuffers_hook(int32_t handle, int32_t group)
+{
+    scePthreadMutexLock(&g_lock);
+    if (handle == g_video_handle) {
+        for (int i = 0; i < MAX_BUFFERS; i++)
+            if (g_buf_group[i] == group) g_buf[i] = NULL;
+    }
+    scePthreadMutexUnlock(&g_lock);
+
+    return HOOK_CONTINUE(sceVideoOutUnregisterBuffers,
+        int32_t(*)(int32_t, int32_t), handle, group);
+}
+
+static void *draw_thread(void *arg)
+{
+    (void)arg;
+    int announced = 0, warned = 0;
+    uint64_t began = sceKernelGetProcessTime();
+
+    while (g_running) {
+        int handle = g_video_handle;
+        if (handle < 0) {
+            if (!warned && sceKernelGetProcessTime() - began > 30000000ULL) {
+                Notify(TEX_ICON_SYSTEM, "Clock: game registered no video buffers");
+                warned = 1;
+            }
+            sceKernelUsleep(100000);
+            continue;
+        }
+
+        /* OpenOrbis declares this without a prototype, hence the cast */
+        if (((int32_t(*)(int32_t))sceVideoOutWaitVblank)(handle) != 0)
+            sceKernelUsleep(16000);
+
+        OrbisVideoOutFlipStatus status;
+        memset(&status, 0, sizeof(status));
+        if (sceVideoOutGetFlipStatus(handle, &status) != 0) continue;
+
+        int drew = 0;
+        scePthreadMutexLock(&g_lock);
+        int cur = status.currentBuffer;
+        if (cur >= 0 && cur < MAX_BUFFERS && g_buf[cur]) {
+            draw_clock(g_buf[cur], &g_attr);
+            drew = 1;
+        }
+        scePthreadMutexUnlock(&g_lock);
+
+        if (drew && !announced) {
+            Notify(TEX_ICON_SYSTEM, "Clock: rendering started");
+            announced = 1;
         }
     }
 
-    return HOOK_CONTINUE(sceGnmSubmitAndFlipCommandBuffers,
-                         int32_t(*)(uint32_t, void **, uint32_t *, void **, uint32_t *,
-                                    uint32_t, uint32_t, uint32_t, int64_t),
-                         count, dcbGpuAddrs, dcbSizesInBytes,
-                         ccbGpuAddrs, ccbSizesInBytes,
-                         videoOutHandle, displayBufferIndex, flipMode, flipArg);
+    scePthreadExit(NULL);
+    return NULL;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -241,7 +394,7 @@ static int net_resolve(const char *host, struct in_addr *addr)
     query[2] = 0x01; query[3] = 0x00;
     query[4] = 0x00; query[5] = 0x01;
 
-    uint8_t *qname = query + 12;
+    uint8_t *qname = query;
     size_t qlen = 12;
     const char *p = host;
     while (*p && qlen + 1 + strlen(p) + 5 < sizeof(query)) {
@@ -278,10 +431,7 @@ static int net_resolve(const char *host, struct in_addr *addr)
         uint16_t rdlen = (resp[off + 8] << 8) | resp[off + 9];
         off += 10;
         if (type == 1 && klass == 1 && rdlen == 4 && off + 4 <= (size_t)n) {
-            addr->s_addr = ((uint32_t)resp[off] << 24) |
-                           ((uint32_t)resp[off + 1] << 16) |
-                           ((uint32_t)resp[off + 2] << 8)  |
-                           ((uint32_t)resp[off + 3]);
+            memcpy(&addr->s_addr, resp + off, 4); /* already network order */
             ret = 0;
             break;
         }
@@ -372,7 +522,7 @@ static int http_fetch_country(const char *host, const char *path,
     if (connect(sock, (struct sockaddr *)&srv, sizeof(srv)) < 0) goto done;
 
     snprintf(req, sizeof(req),
-             "GET %s HTTP/1.1\r\n"
+             "GET %s HTTP/1.0\r\n"
              "Host: %s\r\n"
              "Connection: close\r\n"
              "\r\n", path, host);
@@ -413,28 +563,38 @@ static void *time_thread(void *arg)
 {
     (void)arg;
     final_printf("[clock] time thread started\n");
+    int warned = 0;
 
     while (g_running) {
         time_t t = 0;
-        if (ntp_fetch(NTP_SERVER, &t) == 0) {
-            g_utc_now = t;
+        int ok = ntp_fetch(NTP_SERVER, &t) == 0;
+        if (ok) {
+            g_time_offset = (int64_t)t - (int64_t)(sceKernelGetProcessTime() / 1000000);
+            if (!g_have_time) {
+                Notify(TEX_ICON_SYSTEM, "Clock: fetched time %02d:%02d:%02d UTC",
+                       (int)((t / 3600) % 24), (int)((t / 60) % 60), (int)(t % 60));
+            }
             g_have_time = 1;
+        } else if (!g_have_time && !warned) {
+            Notify(TEX_ICON_SYSTEM, "Clock: time fetch failed, retrying");
+            warned = 1;
         }
 
         if (!g_have_country) {
             char country_buf[16];
             if (http_fetch_country(IP_API_HOST, IP_API_PATH,
-                                   country_buf, sizeof(country_buf)) == 0) {
-                strncpy(g_country, country_buf, sizeof(g_country) - 1);
-                g_country[sizeof(g_country) - 1] = '\0';
+                                   country_buf, sizeof(country_buf)) == 0 &&
+                strlen(country_buf) == 2) {
+                memcpy(g_country, country_buf, 3);
                 g_have_country = 1;
-            } else {
-                strncpy(g_country, "?", sizeof(g_country) - 1);
-                g_country[sizeof(g_country) - 1] = '\0';
+                Notify(TEX_ICON_SYSTEM, "Clock: fetched country %s", g_country);
             }
         }
 
-        sleep(NTP_RESYNC_SEC);
+        /* short naps so unload does not wait for the whole interval */
+        int wait = (g_have_time && g_have_country) ? NTP_RESYNC_SEC : RETRY_SEC;
+        for (int i = 0; i < wait * 5 && g_running; i++)
+            sceKernelUsleep(200000);
     }
 
     scePthreadExit(NULL);
@@ -461,17 +621,24 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
 
     g_running = 1;
 
-    OrbisPthread time_th;
-    scePthreadCreate(&time_th, NULL, time_thread, NULL, "clock_time_thread");
+    scePthreadMutexInit(&g_lock, NULL, "clock_lock");
 
-    /* Hook the GNM flip so we draw the clock on every frame */
-    HOOK32(sceGnmSubmitAndFlipCommandBuffers);
+    /* Hook first: games register their buffers early in startup */
+    HOOK32(sceVideoOutRegisterBuffers);
+    HOOK32(sceVideoOutUnregisterBuffers);
 
     /* Notification includes version so user can tell it's the updated build */
     char msg[128];
     snprintf(msg, sizeof(msg), "Clock v%d.%02d loaded",
              (g_pluginVersion >> 8) & 0xFF, g_pluginVersion & 0xFF);
     NotifyStatic(TEX_ICON_SYSTEM, msg);
+
+    g_time_started = scePthreadCreate(&g_time_th, NULL, time_thread, NULL,
+                                      "clock_time_thread") == 0;
+    g_draw_started = scePthreadCreate(&g_draw_th, NULL, draw_thread, NULL,
+                                      "clock_draw_thread") == 0;
+    if (!g_time_started || !g_draw_started)
+        NotifyStatic(TEX_ICON_SYSTEM, "Clock: failed to start threads");
 
     final_printf("[clock] plugin_load complete\n");
     return 0;
@@ -483,7 +650,11 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[])
     (void)argv;
 
     g_running = 0;
-    UNHOOK(sceGnmSubmitAndFlipCommandBuffers);
+    if (g_draw_started) scePthreadJoin(g_draw_th, NULL);
+    if (g_time_started) scePthreadJoin(g_time_th, NULL);
+    UNHOOK(sceVideoOutRegisterBuffers);
+    UNHOOK(sceVideoOutUnregisterBuffers);
+    scePthreadMutexDestroy(&g_lock);
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
     NotifyStatic(TEX_ICON_SYSTEM, "Clock plugin unloaded");
     return 0;
