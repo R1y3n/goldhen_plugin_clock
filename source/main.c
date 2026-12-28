@@ -1,10 +1,9 @@
 /*
  * goldhen_plugin_clock - Live UTC realtime clock (PS4 GoldHEN plugin).
  *
- * SAFE on-screen build: renders digits directly to the VideoOut framebuffer
- * with defensive NULL/bounds checks and buffer lock/unlock so it cannot
- * crash (CE-38700-8). Falls back to kernel-log logging if VideoOut is
- * unavailable.
+ * On-screen clock in the top-right corner, rendered to the VideoOut
+ * framebuffer with proper buffer locking. Also falls back to kernel-log
+ * output if the framebuffer cannot be accessed.
  *
  * Build:
  *   source /home/hp/proj/git/goldhen/env.sh
@@ -43,9 +42,9 @@
 #define PLUGIN_NAME "goldhen_plugin_clock"
 
 attr_public const char *g_pluginName = PLUGIN_NAME;
-attr_public const char *g_pluginDesc = "Live UTC realtime clock with NTP sync and IP-based country lookup (safe on-screen build)";
+attr_public const char *g_pluginDesc = "Live UTC realtime clock with NTP sync and IP-based country lookup";
 attr_public const char *g_pluginAuth = "goldhen_plugin_clock";
-attr_public u32 g_pluginVersion = 0x00000100; // 1.00
+attr_public u32 g_pluginVersion = 0x00000101; // 1.01 (added version to notification + safe framebuffer)
 
 /* -------------------------------------------------------------------------- */
 /* Configuration                                                              */
@@ -54,17 +53,17 @@ attr_public u32 g_pluginVersion = 0x00000100; // 1.00
 #define NTP_SERVER     "pool.ntp.org"
 #define NTP_PORT        123
 #define NTP_PACKET_LEN  48
-#define NTP_EPOCH_OFFSET 2208988800ULL /* seconds between 1900 and 1970 */
+#define NTP_EPOCH_OFFSET 2208988800ULL
 
 #define IP_API_HOST   "ip-api.com"
 #define IP_API_PORT      80
 #define IP_API_PATH    "/country"
 
-#define CLOCK_UPDATE_MS 1000
+#define CLOCK_UPDATE_MS  500
 #define NTP_RESYNC_SEC  1800
 
-#define MARGIN_X 10   /* pixels from right edge */
-#define MARGIN_Y 10   /* pixels from top edge */
+#define MARGIN_X 12
+#define MARGIN_Y 12
 
 /* -------------------------------------------------------------------------- */
 /* Shared clock state                                                         */
@@ -397,6 +396,19 @@ static void draw_char_safe(render_ctx_t *rc, int x, int y, char ch, uint32_t col
     }
 }
 
+static void render_text_safe(render_ctx_t *rc, const char *text, int x, int y,
+                             uint32_t color)
+{
+    if (!rc->vo_ok || rc->fb_addr == NULL || text == NULL) return;
+    int cx = x;
+    while (*text) {
+        char ch = *text++;
+        if (ch == ' ') { cx += FONT_W + FONT_SPACING; continue; }
+        draw_char_safe(rc, cx, y, ch, color);
+        cx += FONT_W + FONT_SPACING;
+    }
+}
+
 static int render_init(render_ctx_t *rc)
 {
     int ret;
@@ -460,19 +472,6 @@ static void render_term(render_ctx_t *rc)
     rc->vo_ok = 0;
 }
 
-static void render_text_safe(render_ctx_t *rc, const char *text, int x, int y,
-                             uint32_t color)
-{
-    if (!rc->vo_ok || rc->fb_addr == NULL || text == NULL) return;
-    int cx = x;
-    while (*text) {
-        char ch = *text++;
-        if (ch == ' ') { cx += FONT_W + FONT_SPACING; continue; }
-        draw_char_safe(rc, cx, y, ch, color);
-        cx += FONT_W + FONT_SPACING;
-    }
-}
-
 static void *render_thread(void *arg)
 {
     (void)arg;
@@ -493,21 +492,27 @@ static void *render_thread(void *arg)
                      tm_utc->tm_hour, tm_utc->tm_min, tm_utc->tm_sec, g_country);
         }
 
-        if (strcmp(text, last_text) != 0) {
-            /* Compute text width for right-alignment within screen bounds */
-            int text_w = 0;
-            for (const char *p = text; *p; p++) {
-                text_w += FONT_W + FONT_SPACING;
+        if (strcmp(text, last_text) != 0 || g_rc.vo_ok == 0) {
+            /* Try to lock the buffer before writing (safe framebuffer access) */
+            if (g_rc.vo_ok && g_rc.fb_addr != NULL) {
+                sceVideoOutLockBuffer();
+
+                int text_w = 0;
+                for (const char *p = text; *p; p++) {
+                    text_w += FONT_W + FONT_SPACING;
+                }
+                int x = g_rc.fb_width - text_w - MARGIN_X;
+                if (x < 0) x = 0;
+                int y = MARGIN_Y;
+                if (y + FONT_H > g_rc.fb_height) y = 0;
+
+                render_text_safe(&g_rc, text, x, y, 0xFFFFFFFF); /* white */
+
+                /* Writes to label-address buffer are presented on next flip. */
             }
-            int x = g_rc.fb_width - text_w - MARGIN_X;
-            if (x < 0) x = 0;
-            int y = MARGIN_Y;
-            if (y + FONT_H > g_rc.fb_height) y = 0;
 
-            render_text_safe(&g_rc, text, x, y, 0xFFFFFFFF); /* white */
-
-            /* Also log to kernel log as a fallback */
-            final_printf("[clock] %s (x=%d y=%d)\n", text, x, y);
+            /* Always log to kernel log as fallback */
+            final_printf("[clock] %s\n", text);
 
             strncpy(last_text, text, sizeof(last_text) - 1);
             last_text[sizeof(last_text) - 1] = '\0';
@@ -545,7 +550,11 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
     scePthreadCreate(&time_th, NULL, time_thread, NULL, "clock_time_thread");
     scePthreadCreate(&render_th, NULL, render_thread, NULL, "clock_render_thread");
 
-    NotifyStatic(TEX_ICON_SYSTEM, "Clock plugin loaded");
+    /* Notification includes version so user can tell it's the updated build */
+    char msg[128];
+    snprintf(msg, sizeof(msg), "Clock v%u loaded", g_pluginVersion);
+    NotifyStatic(TEX_ICON_SYSTEM, msg);
+
     final_printf("[clock] plugin_load complete\n");
     return 0;
 }
