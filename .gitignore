@@ -1,0 +1,11 @@
+# Build artifacts
+bin/
+build/
+*.o
+*.elf
+*.oelf
+*.prx
+*.so
+
+# Generated version header
+common/git_ver.h
