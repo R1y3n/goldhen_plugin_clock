@@ -46,7 +46,7 @@
 attr_public const char *g_pluginName = PLUGIN_NAME;
 attr_public const char *g_pluginDesc = "Live local realtime clock with NTP sync (top-right overlay)";
 attr_public const char *g_pluginAuth = "goldhen_plugin_clock";
-attr_public u32 g_pluginVersion = 0x00000203; // 2.03 (removed scePadRead hook, defensive pointer checks)
+attr_public u32 g_pluginVersion = 0x00000204; // 2.04 (poll pad for R1+L1, no pad hooks)
 
 /* -------------------------------------------------------------------------- */
 /* Configuration                                                              */
@@ -265,7 +265,6 @@ static void draw_clock(void *buf, const OrbisVideoOutBufferAttribute *a)
 
 HOOK_INIT(sceVideoOutRegisterBuffers);
 HOOK_INIT(sceVideoOutUnregisterBuffers);
-HOOK_INIT(scePadReadState);
 
 static int32_t sceVideoOutRegisterBuffers_hook(
     int32_t handle, int32_t startIndex, void *const *addresses,
@@ -325,36 +324,38 @@ static int32_t sceVideoOutUnregisterBuffers_hook(int32_t handle, int32_t group)
 }
 
 /* -------------------------------------------------------------------------- */
-/* Pad toggle via hook on scePadReadState                                     */
-/*                                                                             */
-/* We do NOT open our own pad handle or spawn a pad thread — that conflicts   */
-/* with games. Instead we hook scePadReadState and inspect the buttons the    */
-/* game already reads. Zero input hijacking, zero exclusive controller access. */
+/* R1+L1 toggle                                                               */
+/*                                                                            */
+/* Polled from the draw thread, with no pad hooks: many games read input      */
+/* through scePadRead, not scePadReadState. We only look up the handle the    */
+/* game already opened (never scePadInit/scePadOpen), and scePadReadState     */
+/* returns the latest state without consuming the game's buffered input.      */
 /* -------------------------------------------------------------------------- */
 
-static int32_t scePadReadState_hook(int32_t handle, OrbisPadData *pData)
+static void poll_toggle(void)
 {
-    int32_t ret = HOOK_CONTINUE(scePadReadState,
-        int32_t(*)(int32_t, OrbisPadData *), handle, pData);
+    OrbisUserServiceLoginUserIdList users;
+    if (sceUserServiceGetLoginUserIdList(&users) != 0) return;
 
-    if (ret != 0 || pData == NULL) return ret;
+    int held = 0;
+    for (int i = 0; i < ORBIS_USER_SERVICE_MAX_LOGIN_USERS; i++) {
+        if (users.userId[i] == ORBIS_USER_SERVICE_USER_ID_INVALID) continue;
 
-    /* Basic pointer sanity check before touching any field */
-    if ((uintptr_t)pData < 0x10000000ull) return ret;
+        int32_t pad = scePadGetHandle(users.userId[i], ORBIS_PAD_PORT_TYPE_STANDARD, 0);
+        if (pad < 0) continue; /* the game has not opened this pad */
 
-    if (pData->connected) {
-        int r1l1 = (pData->buttons & ORBIS_PAD_BUTTON_R1) &&
-                   (pData->buttons & ORBIS_PAD_BUTTON_L1);
-        if (r1l1 && !g_prev_r1l1) {
-            g_clock_visible = !g_clock_visible;
-        }
-        g_prev_r1l1 = r1l1;
+        OrbisPadData data;
+        memset(&data, 0, sizeof(data));
+        if (scePadReadState(pad, &data) != 0 || !data.connected) continue;
+
+        const uint32_t combo = ORBIS_PAD_BUTTON_L1 | ORBIS_PAD_BUTTON_R1;
+        if ((data.buttons & combo) == combo) held = 1;
     }
 
-    return ret;
+    /* toggle once per press, not once per frame */
+    if (held && !g_prev_r1l1) g_clock_visible = !g_clock_visible;
+    g_prev_r1l1 = held;
 }
-
-/* -------------------------------------------------------------------------- */
 
 static void *draw_thread(void *arg)
 {
@@ -376,6 +377,8 @@ static void *draw_thread(void *arg)
         /* OpenOrbis declares this without a prototype, hence the cast */
         if (((int32_t(*)(int32_t))sceVideoOutWaitVblank)(handle) != 0)
             sceKernelUsleep(16000);
+
+        poll_toggle();
 
         OrbisVideoOutFlipStatus status;
         memset(&status, 0, sizeof(status));
@@ -607,7 +610,6 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
     /* Hook first: games register their buffers early in startup */
     HOOK32(sceVideoOutRegisterBuffers);
     HOOK32(sceVideoOutUnregisterBuffers);
-    HOOK32(scePadReadState);
 
     /* Notification includes version so user can tell it's the updated build */
     /* char msg[128];
@@ -636,7 +638,6 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[])
     if (g_time_started) scePthreadJoin(g_time_th, NULL);
     UNHOOK(sceVideoOutRegisterBuffers);
     UNHOOK(sceVideoOutUnregisterBuffers);
-    UNHOOK(scePadReadState);
     scePthreadMutexDestroy(&g_lock);
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
     /* NotifyStatic(TEX_ICON_SYSTEM, "Clock plugin unloaded"); */
