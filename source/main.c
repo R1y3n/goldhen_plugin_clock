@@ -28,6 +28,7 @@
 #include <orbis/Net.h>
 #include <orbis/UserService.h>
 #include <orbis/SystemService.h>
+#include <orbis/Pad.h>
 #include <orbis/VideoOut.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -45,7 +46,7 @@
 attr_public const char *g_pluginName = PLUGIN_NAME;
 attr_public const char *g_pluginDesc = "Live local realtime clock with NTP sync (top-right overlay)";
 attr_public const char *g_pluginAuth = "goldhen_plugin_clock";
-attr_public u32 g_pluginVersion = 0x00000104; // 1.04 (localtime, no country)
+attr_public u32 g_pluginVersion = 0x00000105; // 1.05 (R1+L1 toggle)
 
 /* -------------------------------------------------------------------------- */
 /* Configuration                                                              */
@@ -76,14 +77,18 @@ attr_public u32 g_pluginVersion = 0x00000104; // 1.04 (localtime, no country)
 /* -------------------------------------------------------------------------- */
 
 static volatile int g_running = 1;
+static volatile int g_clock_visible = 0; /* default off; R1+L1 toggles */
+static volatile int g_prev_r1l1 = 0;
 static volatile int64_t g_time_offset = 0; /* UTC minus process uptime, seconds */
 static volatile int64_t g_tz_offset_sec = 0; /* system timezone offset, seconds */
 static volatile int g_have_time = 0;
 
 static OrbisPthread g_time_th;
 static OrbisPthread g_draw_th;
+static OrbisPthread g_pad_th;
 static int g_time_started = 0;
 static int g_draw_started = 0;
+static int g_pad_started = 0;
 
 /* Display buffers captured from the game (guarded by g_lock) */
 static OrbisPthreadMutex g_lock;
@@ -212,6 +217,8 @@ static int make_writable(void *buf, const OrbisVideoOutBufferAttribute *a)
 
 static void draw_clock(void *buf, const OrbisVideoOutBufferAttribute *a)
 {
+    if (!g_clock_visible) return;
+
     char text[64];
     if (g_have_time) {
         time_t now = (time_t)(g_time_offset + (int64_t)(sceKernelGetProcessTime() / 1000000));
@@ -356,6 +363,66 @@ static void *draw_thread(void *arg)
             Notify(TEX_ICON_SYSTEM, "Clock: rendering started");
             announced = 1;
         }
+    }
+
+    scePthreadExit(NULL);
+    return NULL;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Pad input thread (R1+L1 toggles clock visibility)                          */
+/* -------------------------------------------------------------------------- */
+
+static int32_t pad_open_handle(void)
+{
+    int32_t padHandle = 0;
+    int32_t userID = 0;
+    OrbisUserServiceInitializeParams param;
+    param.priority = ORBIS_KERNEL_PRIO_FIFO_LOWEST;
+    if (sceUserServiceInitialize(&param) < 0) return 0;
+    if (sceUserServiceGetInitialUser(&userID) < 0) return 0;
+    padHandle = scePadOpen(userID, 0, 0, 0);
+    if (padHandle == ORBIS_PAD_ERROR_ALREADY_OPENED)
+        padHandle = scePadGetHandle(userID, 0, 0);
+    if (padHandle < 0) padHandle = 0;
+    return padHandle;
+}
+
+static void *pad_thread(void *arg)
+{
+    (void)arg;
+    final_printf("[clock] pad thread started\n");
+
+    if (scePadInit() < 0) {
+        final_printf("[clock] scePadInit failed\n");
+        scePthreadExit(NULL);
+        return NULL;
+    }
+
+    int32_t padHandle = pad_open_handle();
+    if (padHandle <= 0) {
+        final_printf("[clock] could not open pad handle\n");
+        scePthreadExit(NULL);
+        return NULL;
+    }
+
+    OrbisPadData pData;
+    while (g_running) {
+        int32_t ret = scePadReadState(padHandle, &pData);
+        if (ret == 0 && pData.connected) {
+            int r1l1 = (pData.buttons & ORBIS_PAD_BUTTON_R1) &&
+                       (pData.buttons & ORBIS_PAD_BUTTON_L1);
+            if (r1l1 && !g_prev_r1l1) {
+                /* Rising edge: toggle */
+                g_clock_visible = !g_clock_visible;
+                final_printf("[clock] R1+L1: clock %s\n",
+                             g_clock_visible ? "ON" : "OFF");
+                NotifyStatic(TEX_ICON_SYSTEM,
+                             g_clock_visible ? "Clock ON" : "Clock OFF");
+            }
+            g_prev_r1l1 = r1l1;
+        }
+        sceKernelUsleep(50000); /* 50 ms poll */
     }
 
     scePthreadExit(NULL);
@@ -557,6 +624,12 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
         }
     }
 
+    /* Load Pad sysmodule for R1+L1 toggle */
+    int pr = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_PAD);
+    if (pr != 0) {
+        final_printf("[clock] load PAD = 0x%08x\n", pr);
+    }
+
     g_running = 1;
 
     scePthreadMutexInit(&g_lock, NULL, "clock_lock");
@@ -575,7 +648,9 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
                                       "clock_time_thread") == 0;
     g_draw_started = scePthreadCreate(&g_draw_th, NULL, draw_thread, NULL,
                                       "clock_draw_thread") == 0;
-    if (!g_time_started || !g_draw_started)
+    g_pad_started = scePthreadCreate(&g_pad_th, NULL, pad_thread, NULL,
+                                     "clock_pad_thread") == 0;
+    if (!g_time_started || !g_draw_started || !g_pad_started)
         NotifyStatic(TEX_ICON_SYSTEM, "Clock: failed to start threads");
 
     final_printf("[clock] plugin_load complete\n");
@@ -590,6 +665,7 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[])
     g_running = 0;
     if (g_draw_started) scePthreadJoin(g_draw_th, NULL);
     if (g_time_started) scePthreadJoin(g_time_th, NULL);
+    if (g_pad_started) scePthreadJoin(g_pad_th, NULL);
     UNHOOK(sceVideoOutRegisterBuffers);
     UNHOOK(sceVideoOutUnregisterBuffers);
     scePthreadMutexDestroy(&g_lock);
