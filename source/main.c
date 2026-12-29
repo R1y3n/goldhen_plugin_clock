@@ -27,6 +27,7 @@
 #include <orbis/Sysmodule.h>
 #include <orbis/Net.h>
 #include <orbis/UserService.h>
+#include <orbis/SystemService.h>
 #include <orbis/VideoOut.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -42,9 +43,9 @@
 #define PLUGIN_NAME "goldhen_plugin_clock"
 
 attr_public const char *g_pluginName = PLUGIN_NAME;
-attr_public const char *g_pluginDesc = "Live UTC realtime clock with NTP sync and IP-based country lookup (top-right overlay)";
+attr_public const char *g_pluginDesc = "Live local realtime clock with NTP sync (top-right overlay)";
 attr_public const char *g_pluginAuth = "goldhen_plugin_clock";
-attr_public u32 g_pluginVersion = 0x00000103; // 1.03 (VideoOut buffer overlay)
+attr_public u32 g_pluginVersion = 0x00000104; // 1.04 (localtime, no country)
 
 /* -------------------------------------------------------------------------- */
 /* Configuration                                                              */
@@ -54,10 +55,6 @@ attr_public u32 g_pluginVersion = 0x00000103; // 1.03 (VideoOut buffer overlay)
 #define NTP_PORT        123
 #define NTP_PACKET_LEN  48
 #define NTP_EPOCH_OFFSET 2208988800ULL
-
-#define IP_API_HOST   "ip-api.com"
-#define IP_API_PORT      80
-#define IP_API_PATH    "/line/?fields=countryCode"
 
 #define RETRY_SEC        10
 #define NTP_RESYNC_SEC  1800
@@ -80,9 +77,8 @@ attr_public u32 g_pluginVersion = 0x00000103; // 1.03 (VideoOut buffer overlay)
 
 static volatile int g_running = 1;
 static volatile int64_t g_time_offset = 0; /* UTC minus process uptime, seconds */
+static volatile int64_t g_tz_offset_sec = 0; /* system timezone offset, seconds */
 static volatile int g_have_time = 0;
-static char g_country[16] = "?";
-static int g_have_country = 0;
 
 static OrbisPthread g_time_th;
 static OrbisPthread g_draw_th;
@@ -218,12 +214,14 @@ static void draw_clock(void *buf, const OrbisVideoOutBufferAttribute *a)
 {
     char text[64];
     if (g_have_time) {
-        int64_t now = g_time_offset + (int64_t)(sceKernelGetProcessTime() / 1000000);
-        snprintf(text, sizeof(text), "%02d:%02d:%02d UTC %s",
-                 (int)((now / 3600) % 24), (int)((now / 60) % 60), (int)(now % 60),
-                 g_country);
+        time_t now = (time_t)(g_time_offset + (int64_t)(sceKernelGetProcessTime() / 1000000));
+        now += g_tz_offset_sec; /* apply system timezone offset */
+        int total_seconds = (int)(now % 86400);
+        if (total_seconds < 0) total_seconds += 86400;
+        snprintf(text, sizeof(text), "%02d:%02d:%02d",
+                 total_seconds / 3600, (total_seconds / 60) % 60, total_seconds % 60);
     } else {
-        snprintf(text, sizeof(text), "--:--:-- UTC %s", g_country);
+        snprintf(text, sizeof(text), "--:--:--");
     }
 
     int scale = text_scale(a->width);
@@ -491,70 +489,6 @@ done:
     return ret;
 }
 
-static int http_fetch_country(const char *host, const char *path,
-                              char *out, size_t outsz)
-{
-    int sock = -1;
-    int ret = -1;
-    struct sockaddr_in srv;
-    char req[256];
-    char tmp[2048];
-    struct timeval tv;
-    ssize_t n;
-    size_t tmp_len = 0;
-    char *body;
-
-    sock = socket(AF_INET, SOCK_STREAM, 0);
-    if (sock < 0) return -1;
-
-    tv.tv_sec = 8; tv.tv_usec = 0;
-    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-
-    struct in_addr addr;
-    if (net_resolve(host, &addr) < 0) goto done;
-
-    memset(&srv, 0, sizeof(srv));
-    srv.sin_family = AF_INET;
-    srv.sin_port = htons(IP_API_PORT);
-    srv.sin_addr = addr;
-
-    if (connect(sock, (struct sockaddr *)&srv, sizeof(srv)) < 0) goto done;
-
-    snprintf(req, sizeof(req),
-             "GET %s HTTP/1.0\r\n"
-             "Host: %s\r\n"
-             "Connection: close\r\n"
-             "\r\n", path, host);
-
-    if (send(sock, req, strlen(req), 0) < 0) goto done;
-
-    while ((n = recv(sock, tmp + tmp_len, sizeof(tmp) - tmp_len - 1, 0)) > 0) {
-        tmp_len += (size_t)n;
-        if (tmp_len >= sizeof(tmp) - 1) break;
-    }
-    tmp[tmp_len] = '\0';
-
-    body = strstr(tmp, "\r\n\r\n");
-    if (body == NULL) goto done;
-    body += 4;
-
-    size_t blen = strlen(body);
-    while (blen > 0 && (body[blen - 1] == '\n' || body[blen - 1] == '\r' ||
-                        body[blen - 1] == ' '  || body[blen - 1] == '\t')) {
-        body[--blen] = '\0';
-    }
-
-    if (blen > 0 && blen < outsz) {
-        memcpy(out, body, blen + 1);
-        ret = 0;
-    }
-
-done:
-    if (sock >= 0) close(sock);
-    return ret;
-}
-
 /* -------------------------------------------------------------------------- */
 /* Timekeeping thread                                                         */
 /* -------------------------------------------------------------------------- */
@@ -580,19 +514,8 @@ static void *time_thread(void *arg)
             warned = 1;
         }
 
-        if (!g_have_country) {
-            char country_buf[16];
-            if (http_fetch_country(IP_API_HOST, IP_API_PATH,
-                                   country_buf, sizeof(country_buf)) == 0 &&
-                strlen(country_buf) == 2) {
-                memcpy(g_country, country_buf, 3);
-                g_have_country = 1;
-                Notify(TEX_ICON_SYSTEM, "Clock: fetched country %s", g_country);
-            }
-        }
-
         /* short naps so unload does not wait for the whole interval */
-        int wait = (g_have_time && g_have_country) ? NTP_RESYNC_SEC : RETRY_SEC;
+        int wait = g_have_time ? NTP_RESYNC_SEC : RETRY_SEC;
         for (int i = 0; i < wait * 5 && g_running; i++)
             sceKernelUsleep(200000);
     }
@@ -617,6 +540,21 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
     int nr = sceNetInit();
     if (nr < 0) {
         final_printf("[clock] sceNetInit = 0x%08x (may already be running)\n", nr);
+    }
+
+    /* Load SystemService to read the console's timezone offset */
+    int sr = sceSysmoduleLoadModuleInternal(ORBIS_SYSMODULE_INTERNAL_SYSTEM_SERVICE);
+    if (sr != 0) {
+        final_printf("[clock] load SYSTEM_SERVICE = 0x%08x\n", sr);
+    } else {
+        int32_t tz_min = 0;
+        if (sceSystemServiceParamGetInt(ORBIS_SYSTEM_SERVICE_PARAM_ID_TIME_ZONE, &tz_min) == 0) {
+            g_tz_offset_sec = (int64_t)tz_min * 60;
+            final_printf("[clock] timezone offset: %d min (%lld sec)\n",
+                         tz_min, (long long)g_tz_offset_sec);
+        } else {
+            final_printf("[clock] could not read timezone offset, using UTC\n");
+        }
     }
 
     g_running = 1;
