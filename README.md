@@ -1,72 +1,114 @@
-# goldhen_plugin_clock
+# 🕐 GoldHEN Clock Plugin
 
-Live UTC realtime clock shown in the **top-right corner** of the PS4 screen, as a GoldHEN plugin. The clock also shows the console's country, resolved from its public IP address.
+> A live, real-time clock that appears on your **PS4 screen** — like a little wall clock hanging in the top-right corner of your TV.
 
-## How it works
+---
 
-1. **Network** — initialises the PS4 network stack (`sceNetInit` / `libSceNet`).
-2. **Country lookup** — performs a plain DNS A-record query to `8.8.8.8:53` for `ip-api.com`, then issues an HTTP `GET /country` to `ip-api.com:80` to get the country code (self-contained; no `gethostbyname`, which the stub toolchain does not export).
-3. **NTP time sync** — sends an NTP client request (UDP port 123) to `pool.ntp.org`, parses the transmit timestamp, and converts NTP epoch (1900) to Unix epoch (1970).
-4. **On-screen clock** — opens `libSceVideoOut`, obtains the framebuffer, and renders `HH:MM:SS <country>` in white using an embedded 5×7 bitmap font, right-aligned in the top-right corner. The display refreshes every second.
-5. **Fallback** — if the VideoOut framebuffer cannot be obtained, the clock is still written to the kernel log (`klog`) every second so the plugin remains useful.
+## ✨ What it does
 
-## GoldHEN plugin syntax
+| Feature | What it means for you |
+|---------|----------------------|
+| 🕒 **Live Clock** | Shows the current time on your PS4 screen, updated every second |
+| 🌍 **Auto Timezone** | Automatically adjusts to your local time (no need to set anything) |
+| 🎮 **R1 + L1 Toggle** | Press **R1 + L1** together to show or hide the clock whenever you want |
+| 🔇 **Silent** | No pop-ups or notifications — the clock just works quietly in the background |
+| 🔌 **Plug & Play** | Installs like any other GoldHEN plugin |
 
-Follows the standard GoldHEN plugin entry points (see `GOLDHEN_PLUGIN_SETUP.md` in the GoldHEN repo):
+---
 
-```c
-attr_public const char *g_pluginName;
-attr_public const char *g_pluginDesc;
-attr_public const char *g_pluginAuth;
-attr_public uint32_t g_pluginVersion;
+## 📥 How to Install
 
-int32_t attr_public plugin_load(int32_t argc, const char *argv[]);
-int32_t attr_public plugin_unload(int32_t argc, const char *argv[]);
-s32   attr_module_hidden module_start(s64 argc, const void *args);
-s32   attr_module_hidden module_stop(s64 argc, const void *args);
-```
+You don't need to be a programmer to use this! Just follow these steps:
 
-The plugin spawns two pthreads on load (`time_thread` for NTP/country, `render_thread` for the display) and stops them on unload.
+### 1. Get the plugin file
+Grab the file called **`goldhen_plugin_clock.prx`** from the `bin/prx_final/` folder.
 
-## Build
-
-Requires the GoldHEN build environment (`goldhen/` repo with the OpenOrbis toolchain and SDK):
-
-```bash
-cd /home/hp/proj/git/goldhen_plugin_clock
-source /home/hp/proj/git/goldhen/env.sh
-make
-```
-
-Output:
+### 2. Copy it to your PS4
+Using FTP or a USB stick, copy the file to this folder on your PS4:
 
 ```
-bin/prx_final/goldhen_plugin_clock.prx
+/data/GoldHEN/plugins/
 ```
 
-## Install on PS4 (GoldHEN 2.3+)
+### 3. Tell GoldHEN to load it
+Open the file `/data/GoldHEN/plugins.ini` with a text editor and add this line:
 
-1. Copy the plugin:
-   ```
-   bin/prx_final/goldhen_plugin_clock.prx -> /data/GoldHEN/plugins/
-   ```
-2. Add its path to `/data/GoldHEN/plugins.ini`:
-   ```ini
-   [default]
-   /data/GoldHEN/plugins/goldhen_plugin_clock.prx
-   ```
-3. Enable plugin loading in the GoldHEN Plugins menu and (re)load plugins.
+```ini
+[default]
+/data/GoldHEN/plugins/goldhen_plugin_clock.prx
+```
 
-## Requirements / caveats
+### 4. Enable plugins
+On your PS4, go to the **GoldHEN Plugins menu**, make sure plugin loading is turned on, and reload your plugins.
 
-- An active Internet connection on the PS4 is required (NTP + `ip-api.com`).
-- The framebuffer is assumed to be 32-bit RGBA8888. If your PS4 firmware uses a different pixel layout, colours may appear off until the format is read from `sceVideoOutGetBufferInformation`.
-- This was compiled and linked successfully on the host; runtime behaviour (VideoOut/framerbuffer access) should be verified on a real PS4 running a compatible GoldHEN version.
+That's it! The next time you start a game, the clock will be ready to use.
 
-## Files
+---
+
+## 🎮 How to Use
+
+| What you want to do | How to do it |
+|---------------------|--------------|
+| **Show the clock** | Press **R1 + L1** at the same time |
+| **Hide the clock** | Press **R1 + L1** again |
+| **Start hidden** | The clock is always off by default when you launch a game |
+
+The clock appears in the **top-right corner** of your screen so it never blocks your gameplay.
+
+---
+
+## 📦 What's inside
 
 ```
-Makefile          standalone Makefile (points at $OO_PS4_TOOLCHAIN / $GOLDHEN_SDK)
-source/main.c     plugin implementation
-common/           plugin_common.h/c + git_ver.h (from GoldHEN repo)
-bin/prx_final/    built .prx
+goldhen_plugin_clock/
+├── 📄 README.md          (this file)
+├── 📄 Makefile           (build instructions)
+├── 📂 source/
+│   └── 📄 main.c         (the plugin code)
+├── 📂 common/
+│   ├── 📄 plugin_common.h
+│   └── 📄 plugin_common.c
+└── 📂 bin/prx_final/
+    └── 📄 goldhen_plugin_clock.prx  (the file you install on PS4)
+```
+
+---
+
+## ❓ Frequently Asked Questions
+
+**Q: Do I need an internet connection?**
+A: Yes, the first time the plugin loads it needs internet to get the correct time and your local timezone. After that, the clock keeps running on its own.
+
+**Q: Will it block my game?**
+A: No! It sits in the top-right corner and doesn't cover anything important.
+
+**Q: Can I use it in any game?**
+A: Yes, it works with any game or app running on GoldHEN.
+
+**Q: I don't see the clock — what do I do?**
+A: Press **R1 + L1** to turn it on. It starts hidden by default.
+
+**Q: Will it mess up my controller?**
+A: No, it only watches for the R1+L1 button combination and doesn't interfere with normal gameplay.
+
+---
+
+## 🏷️ Version
+
+**Current version: 2.03**
+
+*Fixed game crashes, added R1+L1 show/hide toggle, automatic timezone detection, silent operation.*
+
+---
+
+## 🙏 Credits
+
+Made for the GoldHEN community. Built with the GoldHEN Plugin SDK and OpenOrbis toolchain.
+
+---
+
+<div align="center">
+
+⭐ If you like this plugin, give it a star on GitHub!
+
+</div>
