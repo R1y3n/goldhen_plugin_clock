@@ -28,6 +28,7 @@
 #include <orbis/Net.h>
 #include <orbis/UserService.h>
 #include <orbis/SystemService.h>
+#include <orbis/Pad.h>
 #include <orbis/VideoOut.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -45,7 +46,7 @@
 attr_public const char *g_pluginName = PLUGIN_NAME;
 attr_public const char *g_pluginDesc = "Live local realtime clock with NTP sync (top-right overlay)";
 attr_public const char *g_pluginAuth = "goldhen_plugin_clock";
-attr_public u32 g_pluginVersion = 0x00000200; // 2.0 (silent build, no pad hijack)
+attr_public u32 g_pluginVersion = 0x00000201; // 2.01 (R1+L1 toggle via hook, no pad hijack)
 
 /* -------------------------------------------------------------------------- */
 /* Configuration                                                              */
@@ -76,6 +77,8 @@ attr_public u32 g_pluginVersion = 0x00000200; // 2.0 (silent build, no pad hijac
 /* -------------------------------------------------------------------------- */
 
 static volatile int g_running = 1;
+static volatile int g_clock_visible = 0; /* default off; R1+L1 toggles */
+static volatile int g_prev_r1l1 = 0;
 static volatile int64_t g_time_offset = 0; /* UTC minus process uptime, seconds */
 static volatile int64_t g_tz_offset_sec = 0; /* system timezone offset, seconds */
 static volatile int g_have_time = 0;
@@ -212,6 +215,8 @@ static int make_writable(void *buf, const OrbisVideoOutBufferAttribute *a)
 
 static void draw_clock(void *buf, const OrbisVideoOutBufferAttribute *a)
 {
+    if (!g_clock_visible) return;
+
     char text[64];
     if (g_have_time) {
         time_t now = (time_t)(g_time_offset + (int64_t)(sceKernelGetProcessTime() / 1000000));
@@ -260,6 +265,7 @@ static void draw_clock(void *buf, const OrbisVideoOutBufferAttribute *a)
 
 HOOK_INIT(sceVideoOutRegisterBuffers);
 HOOK_INIT(sceVideoOutUnregisterBuffers);
+HOOK_INIT(scePadReadState);
 
 static int32_t sceVideoOutRegisterBuffers_hook(
     int32_t handle, int32_t startIndex, void *const *addresses,
@@ -317,6 +323,33 @@ static int32_t sceVideoOutUnregisterBuffers_hook(int32_t handle, int32_t group)
     return HOOK_CONTINUE(sceVideoOutUnregisterBuffers,
         int32_t(*)(int32_t, int32_t), handle, group);
 }
+
+/* -------------------------------------------------------------------------- */
+/* Pad toggle via hook on scePadReadState                                     */
+/*                                                                             */
+/* We do NOT open our own pad handle or spawn a pad thread — that conflicts   */
+/* with games. Instead we hook scePadReadState and inspect the buttons the    */
+/* game already reads. Zero input hijacking, zero exclusive controller access. */
+/* -------------------------------------------------------------------------- */
+
+static int32_t scePadReadState_hook(int32_t handle, OrbisPadData *pData)
+{
+    int32_t ret = HOOK_CONTINUE(scePadReadState,
+        int32_t(*)(int32_t, OrbisPadData *), handle, pData);
+
+    if (ret == 0 && pData != NULL && pData->connected) {
+        int r1l1 = (pData->buttons & ORBIS_PAD_BUTTON_R1) &&
+                   (pData->buttons & ORBIS_PAD_BUTTON_L1);
+        if (r1l1 && !g_prev_r1l1) {
+            g_clock_visible = !g_clock_visible;
+        }
+        g_prev_r1l1 = r1l1;
+    }
+
+    return ret;
+}
+
+/* -------------------------------------------------------------------------- */
 
 static void *draw_thread(void *arg)
 {
@@ -569,6 +602,7 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
     /* Hook first: games register their buffers early in startup */
     HOOK32(sceVideoOutRegisterBuffers);
     HOOK32(sceVideoOutUnregisterBuffers);
+    HOOK32(scePadReadState);
 
     /* Notification includes version so user can tell it's the updated build */
     /* char msg[128];
@@ -597,6 +631,7 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[])
     if (g_time_started) scePthreadJoin(g_time_th, NULL);
     UNHOOK(sceVideoOutRegisterBuffers);
     UNHOOK(sceVideoOutUnregisterBuffers);
+    UNHOOK(scePadReadState);
     scePthreadMutexDestroy(&g_lock);
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
     /* NotifyStatic(TEX_ICON_SYSTEM, "Clock plugin unloaded"); */

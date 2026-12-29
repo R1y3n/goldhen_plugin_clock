@@ -18,7 +18,7 @@ TARGETSTUB   := $(OUTPUT_PRX).so
 
 # Libraries linked into the ELF.
 LIBS := -lSceLibcInternal -lGoldHEN_Hook -lkernel -lSceSysmodule \
-        -lSceNet -lSceVideoOut -lSceUserService -lSceSystemService -lresolv
+        -lSceNet -lSceVideoOut -lSceUserService -lSceSystemService -lScePad -lresolv
 
 EXTRAFLAGS := $(DEBUG_FLAGS) $(LOG_TYPE) -fcolor-diagnostics -Wall
 
