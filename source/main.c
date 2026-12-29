@@ -46,7 +46,7 @@
 attr_public const char *g_pluginName = PLUGIN_NAME;
 attr_public const char *g_pluginDesc = "Live local realtime clock with NTP sync (top-right overlay)";
 attr_public const char *g_pluginAuth = "goldhen_plugin_clock";
-attr_public u32 g_pluginVersion = 0x00000202; // 2.02 (hook both scePadReadState + scePadRead)
+attr_public u32 g_pluginVersion = 0x00000203; // 2.03 (removed scePadRead hook, defensive pointer checks)
 
 /* -------------------------------------------------------------------------- */
 /* Configuration                                                              */
@@ -266,7 +266,6 @@ static void draw_clock(void *buf, const OrbisVideoOutBufferAttribute *a)
 HOOK_INIT(sceVideoOutRegisterBuffers);
 HOOK_INIT(sceVideoOutUnregisterBuffers);
 HOOK_INIT(scePadReadState);
-HOOK_INIT(scePadRead);
 
 static int32_t sceVideoOutRegisterBuffers_hook(
     int32_t handle, int32_t startIndex, void *const *addresses,
@@ -338,26 +337,12 @@ static int32_t scePadReadState_hook(int32_t handle, OrbisPadData *pData)
     int32_t ret = HOOK_CONTINUE(scePadReadState,
         int32_t(*)(int32_t, OrbisPadData *), handle, pData);
 
-    if (ret == 0 && pData != NULL && pData->connected) {
-        int r1l1 = (pData->buttons & ORBIS_PAD_BUTTON_R1) &&
-                   (pData->buttons & ORBIS_PAD_BUTTON_L1);
-        if (r1l1 && !g_prev_r1l1) {
-            g_clock_visible = !g_clock_visible;
-        }
-        g_prev_r1l1 = r1l1;
-    }
+    if (ret != 0 || pData == NULL) return ret;
 
-    return ret;
-}
+    /* Basic pointer sanity check before touching any field */
+    if ((uintptr_t)pData < 0x10000000ull) return ret;
 
-/* -------------------------------------------------------------------------- */
-
-static int32_t scePadRead_hook(int32_t handle, OrbisPadData *pData, int32_t count)
-{
-    int32_t ret = HOOK_CONTINUE(scePadRead,
-        int32_t(*)(int32_t, OrbisPadData *, int32_t), handle, pData, count);
-
-    if (ret == 0 && pData != NULL && pData->connected) {
+    if (pData->connected) {
         int r1l1 = (pData->buttons & ORBIS_PAD_BUTTON_R1) &&
                    (pData->buttons & ORBIS_PAD_BUTTON_L1);
         if (r1l1 && !g_prev_r1l1) {
@@ -623,7 +608,6 @@ s32 attr_public plugin_load(s32 argc, const char *argv[])
     HOOK32(sceVideoOutRegisterBuffers);
     HOOK32(sceVideoOutUnregisterBuffers);
     HOOK32(scePadReadState);
-    HOOK32(scePadRead);
 
     /* Notification includes version so user can tell it's the updated build */
     /* char msg[128];
@@ -653,7 +637,6 @@ s32 attr_public plugin_unload(s32 argc, const char *argv[])
     UNHOOK(sceVideoOutRegisterBuffers);
     UNHOOK(sceVideoOutUnregisterBuffers);
     UNHOOK(scePadReadState);
-    UNHOOK(scePadRead);
     scePthreadMutexDestroy(&g_lock);
     final_printf("[GoldHEN] <%s\\Ver.0x%08x> %s\n", g_pluginName, g_pluginVersion, __func__);
     /* NotifyStatic(TEX_ICON_SYSTEM, "Clock plugin unloaded"); */
